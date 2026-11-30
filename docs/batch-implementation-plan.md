@@ -84,27 +84,44 @@ pub struct Path { pub steps: Vec<Obj>, pub reach: u64 }
 /// (a,b) applicable at p iff a <= p+1 <= b; maximize reach, then steps (Finest) / min steps (Fold)
 pub fn best_path(objs: &[Obj], from: u64, limit: Option<u64>, grain: Grain) -> Path;
 
-pub enum StateAvail { Snapshot(Pos), Rebuildable, None }
-pub struct CellView<'a> { cursor: Option<Pos>, state: StateAvail, objs: &'a [Obj],
-    listed: &'a Listed, gap: Option<GapMemo>, parked: Option<ParkReason> }
+pub enum StateAvail { Present, Missing }      // checkpoint snapshot+replay (or in memory) | rebuild
+pub struct CellView<'a> { cursor: Option<Pos>, state: StateAvail, notified: &'a [Obj],
+    listed: &'a Listed, gap: Option<GapMemo>, parked: Option<ParkReason>,
+    last_l0: Option<Pos>, own_hint: Option<u64>, resync: bool }
+pub struct Listed { epochs, levels, round, epochs_round, seen }  // record / record_batch stamp a round
 pub enum ListReq { EpochDirs, Level { epoch: u64, level: u32, start_after: Option<u64> } } // None = full
-pub enum Step { Apply{epoch,obj}, Opener{epoch,obj}, Marker{epoch,cut} }
-pub enum Base { Cursor, Rebuild(Vec<Obj>), ResyncFromZero(Vec<Obj>) }
-pub struct Plan { base: Base, steps: Vec<Step>, dropped: Vec<Obj> }
+pub enum Step { Apply(Obj), Opener(Obj), Marker(Obj) }
+pub enum Base { Cursor, Rebuild(Vec<Obj>), Bootstrap, Resync }
+pub struct Plan { from: Option<Pos>, base: Base, steps: Vec<Step>, probes: Vec<Obj>, dropped: Vec<Obj>,
+    gap: Option<GapMemo>, last_l0: Option<Pos>, known: Vec<Obj> }
 pub enum ParkReason { Hole, AwaitingOpener, Unproven }
 pub enum Decision { Idle, List(Vec<ListReq>), Fetch(Plan), Park(ParkReason) }
 pub fn plan_cell(v: &CellView, s: &PlanSettings) -> Decision;
-pub struct Header { pages: u32, wal_size: u64 }               // from the fetched LTX header
-pub struct Proven { steps: Vec<Step>, head: Option<Pos>, parked: Option<ParkReason>, resync: bool }
+pub struct Fetched { obj: Obj, is_marker: bool }              // from the fetched LTX header
+pub struct Proven { steps: Vec<Step>, head: Option<Pos>, dropped: Vec<Obj>, parked: Option<ParkReason>,
+    resync: bool, gap: Option<GapMemo>, last_l0: Option<Pos> }
 /// cut proven only by a fetched zero-page marker or a full listing of E+1 from TXID 0
-pub fn prove(plan: &Plan, headers: &BTreeMap<Obj, Header>, listed: &Listed, own_epoch: Option<u64>) -> Proven;
+pub fn prove(plan: &Plan, fetched: &[Fetched], listed: &Listed, own_epoch: Option<u64>,
+    s: &PlanSettings) -> Proven;
+impl Proven { pub fn truncate(&self, plan: &Plan, n: usize, s: &PlanSettings) -> Proven; }
+pub fn pending(notified: &[Obj], got: &Proven) -> Vec<Obj>;
+pub const MAX_ROUNDS: u32 = 64;
 pub fn start_after_key(cell: &str, epoch: u64, boundary: u64) -> String;
 pub fn partition_of(cell: &str, p: u32) -> u32;   // sha256(cell)[0..4] BE mod p, p power of two
 ```
 
-The executor loops `plan_cell → List → plan_cell` at most three times per
-run (gap LIST, full-L0 fallback, epoch walk), then `Fetch`; LIST policy stays
-in the pure function.
+The executor loops `plan_cell → List (record) → plan_cell …`, and replans
+after a `prove` that returns `resync` or parks `Unproven` with a new
+`own.json` epoch (`own_hint`). The loop is bounded by `MAX_ROUNDS` (64)
+`plan_cell` calls per cell per run, not by a fixed count of LISTs (the epoch
+walk takes one round per epoch); a cell that hits the bound parks `Unproven`
+with its keys pending. LIST policy stays in the pure function. When a cap
+(rows, bytes, objects) stops a cell before its proven head, the executor
+applies `Proven::truncate(plan, n, s)` (head, `last_l0`, gap and dropped set
+recomputed for the first `n` steps). Pending rule: `pending(notified, got)`
+keeps every notified key that ends past the new head and was not dropped into
+a proven opener (all keys when there is no head); they go to the pending set
+before the broker ack.
 
 I/O seams: `trait Broker { fetch(max, wait) -> Vec<Delivery{token, keys, size}>; ack(tokens) }`;
 `trait Lake { ensure_table; evolve_spec; add_columns(expect_schema_id, cols) -> Applied|Conflict;
@@ -120,7 +137,7 @@ _cdcell/batches/<seq>/p<k>.keys.json        keys + frozen from-cursors, create-o
 _cdcell/batches/<seq>/p<k>.keys.merged      marker: merged into a later seq
 _cdcell/batches/<seq>/p<k>.json             staged result (files with spec/schema id), create-only
 _cdcell/batches/<seq>/commit.json           create-only {partitions: {k: sha256(p<k>.json)}, fence_new_id}
-_cdcell/p<k>/checkpoint.json                ETag CAS {seq, cells{cursor, boundary, snapshot, replay, gap, parked}}
+_cdcell/p<k>/checkpoint.json                ETag CAS {seq, cells{cursor, last_l0, gap, parked, snapshot, replay}}
 _cdcell/p<k>/pending.json                   ETag CAS {seq, keys}
 _cdcell/schemas/<ns.table>/registry.json    CAS counter, fingerprint → version
 snapshots/<urlenc(cell)>/<epoch:020>-<txid:020>.zst
@@ -137,7 +154,7 @@ snapshots/<urlenc(cell)>/<epoch:020>-<txid:020>.zst
 ## 2. PR stack (on top of `batch-design`, PR #7)
 
 ### PR 0 spikes (no product code; findings recorded here)
-1. **L0 straddle (M8):** kit primitive `Celld::drain_l0_from(seed)` (one merged L0 from a seed position,
+1. **L0 straddle:** kit primitive `Celld::drain_l0_from(seed)` (one merged L0 from a seed position,
    as celld `sync_cell`) and straddle generators; confirm a drain L0 `1-600` over L1s `1-256`, `257-512`,
    and that StartAfter + full-L0 fallback closes every generated gap.
 2. **Marker identification:** real celld paged markers have zero pages and `wal_size == 0`; no bucket-mode
@@ -184,6 +201,10 @@ start-after), `gap_not_closed_by_start_after_lists_l0_in_full`, `missing_end_adv
 `own_missing_or_unparseable_proves_nothing`, `released_owner_same_epoch_still_proves`,
 `cursor_epoch_gcd_resyncs_from_owner_chain_head`, `start_after_key_excludes_min_at_or_below_boundary`,
 `fold_grain_selects_l1_over_l0s`, `partition_of_pinned_values`, `partition_doubling_splits_ranges`.
+Plus `tests/plan_props.rs` and the model-based `tests/plan_model.rs` (simulated celld with takeovers,
+stalls, zombies, paged and snapshot epochs, racing runs, caps via `Proven::truncate`, the pending set
+carried between runs; checks safety against the owner's lineage, liveness, termination within
+`MAX_ROUNDS`, determinism). Each shrunk failure in `plan_model.proptest-regressions` has a named test.
 Acceptance: every row of the design's late/lost table has a named test; no async in plan.rs/chain.rs.
 
 ### PR 3 `batch/3-state`: state prefix, snapshots, registry, store layers
