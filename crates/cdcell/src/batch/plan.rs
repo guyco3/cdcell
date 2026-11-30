@@ -37,26 +37,44 @@ pub struct LevelList {
     /// min is above `s` ([`start_after_key`]).
     pub start_after: Option<u64>,
     pub objs: Vec<Obj>,
+    /// The round of the latest listing from TXID 0 (0: none).
+    pub full_round: u32,
 }
 
 /// The LIST results of this run for one cell, as the executor records them.
+///
+/// Listings are snapshots taken at different times, so each is stamped
+/// with a **round**: one per [`Listed::record`] call (or one for a whole
+/// [`Listed::record_batch`] of concurrent requests), from 1; notified keys
+/// count as round 0 (they existed before the run). A listing proves that
+/// something is *absent* (an epoch has no objects, ends elsewhere than a
+/// cut, or does not exist) only relative to objects known to exist before
+/// it was taken: objects can land in an epoch until its successor's
+/// restore LIST (D6, D10).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     /// The delimiter listing of `cells/<cell>/ltx/`: every epoch that has
     /// objects. `None` until listed.
     pub epochs: Option<BTreeSet<u64>>,
     pub levels: BTreeMap<(u64, u32), LevelList>,
+    /// The last round recorded.
+    pub round: u32,
+    /// The round of the latest delimiter listing.
+    pub epochs_round: u32,
+    /// The round each listed object was first seen in.
+    pub seen: BTreeMap<Obj, u32>,
 }
 
 impl Listed {
-    /// Records a delimiter listing.
+    /// Records a delimiter listing (its own round).
     pub fn add_epochs(&mut self, epochs: impl IntoIterator<Item = u64>) {
-        self.epochs.get_or_insert_with(BTreeSet::new).extend(epochs);
+        self.round += 1;
+        self.put_epochs(epochs, self.round);
     }
 
-    /// Records a level listing. Objects of other epochs or levels, or at or
-    /// below the start, are ignored; listings of the same level merge (the
-    /// union covers from the lower start).
+    /// Records a level listing (its own round). Objects of other epochs or
+    /// levels, or at or below the start, are ignored; listings of the same
+    /// level merge (the union covers from the lower start).
     pub fn add_level(
         &mut self,
         epoch: u64,
@@ -64,38 +82,90 @@ impl Listed {
         start_after: Option<u64>,
         objs: impl IntoIterator<Item = Obj>,
     ) {
+        self.round += 1;
+        self.put_level(epoch, level, start_after, objs, self.round);
+    }
+
+    fn put_epochs(&mut self, epochs: impl IntoIterator<Item = u64>, round: u32) {
+        self.epochs.get_or_insert_with(BTreeSet::new).extend(epochs);
+        self.epochs_round = round;
+    }
+
+    fn put_level(
+        &mut self,
+        epoch: u64,
+        level: u32,
+        start_after: Option<u64>,
+        objs: impl IntoIterator<Item = Obj>,
+        round: u32,
+    ) {
         let new: Vec<Obj> = objs
             .into_iter()
             .filter(|o| o.epoch == epoch && o.level == level)
             .filter(|o| start_after.is_none_or(|s| o.min > s))
             .collect();
+        for o in &new {
+            self.seen.entry(*o).or_insert(round);
+        }
         let e = self
             .levels
             .entry((epoch, level))
             .or_insert_with(|| LevelList {
                 start_after,
                 objs: Vec::new(),
+                full_round: 0,
             });
         e.start_after = match (e.start_after, start_after) {
             (Some(a), Some(b)) => Some(a.min(b)),
             _ => None,
         };
+        if start_after.is_none() {
+            e.full_round = round;
+        }
         e.objs.extend(new);
         e.objs.sort();
         e.objs.dedup();
     }
 
     /// Records the result of one request (`epochs` for
-    /// [`ListReq::EpochDirs`], `objs` for a level).
+    /// [`ListReq::EpochDirs`], `objs` for a level) as its own round: the
+    /// executor issued it after every request recorded before it.
     pub fn record(&mut self, req: &ListReq, epochs: &[u64], objs: &[Obj]) {
-        match *req {
-            ListReq::EpochDirs => self.add_epochs(epochs.iter().copied()),
-            ListReq::Level {
-                epoch,
-                level,
-                start_after,
-            } => self.add_level(epoch, level, start_after, objs.iter().copied()),
+        self.record_batch([(req, epochs, objs)]);
+    }
+
+    /// Records requests that ran concurrently, as one round.
+    pub fn record_batch<'x>(
+        &mut self,
+        results: impl IntoIterator<Item = (&'x ListReq, &'x [u64], &'x [Obj])>,
+    ) {
+        self.round += 1;
+        let round = self.round;
+        for (req, epochs, objs) in results {
+            match *req {
+                ListReq::EpochDirs => self.put_epochs(epochs.iter().copied(), round),
+                ListReq::Level {
+                    epoch,
+                    level,
+                    start_after,
+                } => self.put_level(epoch, level, start_after, objs.iter().copied(), round),
+            }
         }
+    }
+
+    /// Every level celld writes is listed from TXID 0 in a round after
+    /// `after`.
+    fn full_after(&self, epoch: u64, after: u32) -> bool {
+        LEVELS.iter().all(|&l| {
+            self.levels
+                .get(&(epoch, l))
+                .is_some_and(|ll| ll.start_after.is_none() && ll.full_round > after)
+        })
+    }
+
+    /// The delimiter listing was taken in a round after `after`.
+    fn epochs_after(&self, after: u32) -> bool {
+        self.epochs.is_some() && self.epochs_round > after
     }
 
     /// Is a listing of `level` from `start_after` already in hand?
@@ -192,8 +262,8 @@ pub struct Plan {
     pub gap: Option<GapMemo>,
     /// The highest L0 end (or marker) at or below the cursor, carried.
     pub last_l0: Option<Pos>,
-    /// Every object the planner knew of (notified and listed): the proof
-    /// walks the same knowledge.
+    /// The notified objects (they existed before the run): with the
+    /// listings, the proof walks the same knowledge as the planner.
     pub known: Vec<Obj>,
 }
 
@@ -317,6 +387,111 @@ pub struct Proven {
     pub last_l0: Option<Pos>,
 }
 
+/// The most [`plan_cell`] calls the executor makes for one cell in one run
+/// (LIST rounds and replans after [`prove`]). A cell that reaches it parks
+/// [`ParkReason::Unproven`] with all its keys pending ([`pending`]). The
+/// walk down epochs takes one round per epoch, so this also caps how many
+/// epochs past the cursor one run can link; `tests/plan_model.rs` checks
+/// that no generated history needs more.
+pub const MAX_ROUNDS: u32 = 64;
+
+impl Proven {
+    /// The first `n` proven steps only, with the head, `last_l0`, gap memo,
+    /// park and dropped set recomputed for them, as [`prove`] would have
+    /// returned for a plan cut after step `n`. The executor uses it when a
+    /// cap (rows, bytes, objects) stops a cell before its proven head; the
+    /// keys past the new head stay pending ([`pending`]). Not for a
+    /// `resync` result (it has no steps).
+    pub fn truncate(&self, plan: &Plan, n: usize, s: &PlanSettings) -> Proven {
+        debug_assert!(!self.resync, "truncate of a resync result");
+        if n >= self.steps.len() {
+            return self.clone();
+        }
+        let steps = self.steps[..n].to_vec();
+        let mut last_l0 = base_last_l0(plan);
+        let mut head = plan.from;
+        for st in &steps {
+            let o = st.obj();
+            let at = Pos {
+                epoch: o.epoch,
+                txid: o.max,
+            };
+            if o.level == 0 {
+                last_l0 = Some(at);
+            }
+            head = Some(at);
+        }
+        // Objects are dropped only into a proven opener: keep them only if
+        // every opener of the full result is still applied. Otherwise they
+        // stay pending, and the next run drops them again.
+        let openers_kept = self.steps[n..]
+            .iter()
+            .all(|st| !matches!(st, Step::Opener(_)));
+        let dropped = if openers_kept {
+            self.dropped.clone()
+        } else {
+            Vec::new()
+        };
+        let mut out = Proven {
+            steps,
+            head,
+            dropped,
+            parked: None,
+            resync: false,
+            gap: None,
+            last_l0,
+        };
+        if let Some(g) = plan.gap.filter(|g| out.head == Some(g.at)) {
+            out.gap = Some(g);
+            if g.lists >= s.gap_lists {
+                out.parked = Some(ParkReason::Hole);
+            }
+        }
+        out
+    }
+}
+
+/// The keys the cell still owes after this run: every notified key that
+/// ends past the new head and was not dropped into an opener. Without a
+/// head (first sight, nothing proven) every key is owed. They go to the
+/// pending set before the broker ack, so a quiet cell never loses them.
+pub fn pending(notified: &[Obj], got: &Proven) -> Vec<Obj> {
+    let dropped: BTreeSet<&Obj> = got.dropped.iter().collect();
+    let mut out: Vec<Obj> = notified
+        .iter()
+        .filter(|o| !dropped.contains(o))
+        .filter(|o| {
+            got.head.is_none_or(|h| {
+                Pos {
+                    epoch: o.epoch,
+                    txid: o.max,
+                } > h
+            })
+        })
+        .copied()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `last_l0` before any step: the plan's, raised by a rebuild's L0s in the
+/// cursor's epoch.
+fn base_last_l0(plan: &Plan) -> Option<Pos> {
+    match (&plan.base, plan.from) {
+        (Base::Rebuild(objs), Some(c)) => objs
+            .iter()
+            .filter(|o| o.level == 0 && o.epoch == c.epoch)
+            .map(|o| Pos {
+                epoch: o.epoch,
+                txid: o.max,
+            })
+            .chain(plan.last_l0)
+            .max(),
+        _ => plan.last_l0,
+    }
+}
+
 /// Decides the next action for one cell.
 ///
 /// LISTs only when the known keys do not give an unbroken, provable chain
@@ -335,7 +510,7 @@ pub fn plan_cell(v: &CellView, s: &PlanSettings) -> Decision {
     let pl = Planner {
         v,
         s,
-        know: Know::new(v.notified.iter().copied(), v.listed, markers),
+        know: Know::new(v.notified.iter().copied(), [], v.listed, markers),
     };
     match v.cursor {
         None => pl.chain_from_zero(Base::Bootstrap),
@@ -363,20 +538,9 @@ pub fn prove(
 ) -> Proven {
     let mut out = Proven {
         head: plan.from,
-        last_l0: plan.last_l0,
+        last_l0: base_last_l0(plan),
         ..Proven::default()
     };
-    if let (Base::Rebuild(objs), Some(c)) = (&plan.base, plan.from) {
-        out.last_l0 = objs
-            .iter()
-            .filter(|o| o.level == 0 && o.epoch == c.epoch)
-            .map(|o| Pos {
-                epoch: o.epoch,
-                txid: o.max,
-            })
-            .chain(out.last_l0)
-            .max();
-    }
     let work = !plan.steps.is_empty() || !plan.probes.is_empty();
     let floor = match plan.base {
         Base::Bootstrap | Base::Resync => None,
@@ -395,10 +559,10 @@ pub fn prove(
         .map(|f| f.obj)
         .collect();
     let know = Know::new(
-        plan.known
+        plan.known.iter().copied(),
+        plan.steps
             .iter()
-            .copied()
-            .chain(plan.steps.iter().map(Step::obj))
+            .map(Step::obj)
             .chain(plan.probes.iter().copied())
             .chain(fetched.iter().map(|f| f.obj)),
         listed,
@@ -516,6 +680,10 @@ enum Markers<'a> {
 /// The known objects of a cell (notified, listed, fetched) by epoch.
 struct Know<'a> {
     by_epoch: BTreeMap<u64, Vec<Obj>>,
+    /// The round each object is known to exist by (0: notified, before
+    /// the run; a listing's round; `u32::MAX`: only fetched, after every
+    /// listing).
+    seen: BTreeMap<Obj, u32>,
     listed: &'a Listed,
     markers: Markers<'a>,
 }
@@ -528,13 +696,19 @@ struct Link {
     epoch: u64,
     cut: Option<u64>,
     lo: Option<u64>,
+    /// With a cut: the round by which the epoch that set it existed, so
+    /// every object of this epoch up to the cut was in place (a listing
+    /// newer than it shows them all).
+    at: Option<u32>,
 }
 
-/// A listing that would let the walk continue.
+/// A listing that would let the walk continue: taken in a round after the
+/// given one, when it must show an absence below a cut whose epoch was
+/// known to exist by then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
-    Dirs,
-    Epoch(u64),
+    Dirs(Option<u32>),
+    Epoch(u64, Option<u32>),
 }
 
 /// Why a walk ended.
@@ -604,12 +778,33 @@ impl Walk {
 }
 
 impl<'a> Know<'a> {
-    fn new(objs: impl IntoIterator<Item = Obj>, listed: &'a Listed, markers: Markers<'a>) -> Self {
+    /// `notified` existed before the run (round 0); `fetched` objects not
+    /// otherwise known count as seen after every listing (`u32::MAX`: no
+    /// listing can show an absence relative to them; see the debug
+    /// assertion in [`Know::walk`]).
+    fn new(
+        notified: impl IntoIterator<Item = Obj>,
+        fetched: impl IntoIterator<Item = Obj>,
+        listed: &'a Listed,
+        markers: Markers<'a>,
+    ) -> Self {
+        let mut seen: BTreeMap<Obj, u32> = BTreeMap::new();
+        for o in notified {
+            seen.insert(o, 0);
+        }
+        for (o, &r) in &listed.seen {
+            let e = seen.entry(*o).or_insert(r);
+            *e = (*e).min(r);
+        }
+        for o in fetched {
+            seen.entry(o).or_insert(u32::MAX);
+        }
+        // celld lists levels 0..=9 only.
+        seen.retain(|o, _| o.level <= SNAPSHOT_LEVEL && o.min <= o.max);
         let mut by_epoch: BTreeMap<u64, Vec<Obj>> = BTreeMap::new();
-        for o in objs.into_iter().chain(listed.objs().copied()) {
-            // celld lists levels 0..=9 only.
+        for o in listed.objs().chain(seen.keys()) {
             if o.level <= SNAPSHOT_LEVEL && o.min <= o.max {
-                by_epoch.entry(o.epoch).or_default().push(o);
+                by_epoch.entry(o.epoch).or_default().push(*o);
             }
         }
         for objs in by_epoch.values_mut() {
@@ -618,9 +813,19 @@ impl<'a> Know<'a> {
         }
         Know {
             by_epoch,
+            seen,
             listed,
             markers,
         }
+    }
+
+    /// The round by which some object among `objs` is known to exist: its
+    /// epoch's owner had restored by then.
+    fn existed_by(&self, objs: &[Obj]) -> u32 {
+        objs.iter()
+            .map(|o| self.seen.get(o).copied().unwrap_or(u32::MAX))
+            .min()
+            .unwrap_or(u32::MAX)
     }
 
     fn objs(&self, epoch: u64) -> &[Obj] {
@@ -652,6 +857,12 @@ impl<'a> Know<'a> {
                 .is_some_and(|s| !s.contains(&epoch))
     }
 
+    /// No object known, and a delimiter listing after round `after` does
+    /// not show the epoch.
+    fn absent_after(&self, epoch: u64, after: u32) -> bool {
+        self.absent(epoch) && self.listed.epochs_after(after)
+    }
+
     /// The newest epoch known to exist or claimed.
     fn top(&self, own_hint: Option<u64>, cursor: Option<Pos>) -> Option<u64> {
         let dirs = self.listed.epochs.as_ref().and_then(|s| s.last().copied());
@@ -679,19 +890,24 @@ impl<'a> Know<'a> {
     }
 
     /// The next lower epoch that may exist below `cur`, if the epochs in
-    /// between are known not to.
-    fn below(&self, cur: u64, floor: Option<u64>) -> Result<Option<u64>, Need> {
+    /// between are known not to: by adjacency, or by a delimiter listing
+    /// taken after round `after` (when the epoch above the cut was known
+    /// to exist; an older listing can miss an epoch written since).
+    fn below(&self, cur: u64, floor: Option<u64>, after: u32) -> Result<Option<u64>, Need> {
         let dirs = self.listed.epochs.as_ref();
         let mut cands: BTreeSet<u64> = self.by_epoch.keys().copied().collect();
         cands.extend(dirs.into_iter().flatten());
-        if let Some(f) = floor.filter(|&f| !self.absent(f)) {
+        if let Some(f) = floor.filter(|&f| !self.absent_after(f, after)) {
             cands.insert(f);
         }
         let next = cands.range(..cur).next_back().copied();
-        if dirs.is_some() || cur == 0 || (next.is_some() && next == cur.checked_sub(1)) {
+        if self.listed.epochs_after(after)
+            || cur == 0
+            || (next.is_some() && next == cur.checked_sub(1))
+        {
             Ok(next)
         } else {
-            Err(Need::Dirs)
+            Err(Need::Dirs(Some(after)))
         }
     }
 
@@ -704,6 +920,9 @@ impl<'a> Know<'a> {
         let mut links = Vec::new();
         let mut cur = top;
         let mut cut: Option<u64> = None;
+        // The round by which the epoch that set `cut` was known to exist:
+        // listings that show an absence below the cut must be newer.
+        let mut cut_at: u32 = 0;
         loop {
             let objs: Vec<Obj> = self
                 .objs(cur)
@@ -711,27 +930,35 @@ impl<'a> Know<'a> {
                 .filter(|o| cut.is_none_or(|c| o.max <= c))
                 .copied()
                 .collect();
-            let full = self.listed.is_full(cur);
             let is_floor = floor == Some(cur);
+            // Below a cut, an absence counts only from listings taken
+            // after the cut's epoch existed (D10: objects land in an epoch
+            // until its successor restores).
+            let full = match cut {
+                None => self.listed.is_full(cur),
+                Some(_) => self.listed.full_after(cur, cut_at),
+            };
+            let need = Stop::Need(Need::Epoch(cur, cut.map(|_| cut_at)));
             let linked = if objs.is_empty() {
-                let nothing = full || self.absent(cur);
                 if cut.is_none() && !is_floor {
-                    let stop = if nothing {
+                    let stop = if full || self.absent(cur) {
                         Stop::EmptyTop
                     } else {
-                        Stop::Need(Need::Epoch(cur))
+                        need
                     };
                     return Walk { links, stop };
                 }
+                let nothing = full
+                    || match cut {
+                        None => self.absent(cur),
+                        Some(_) => self.absent_after(cur, cut_at),
+                    };
                 if nothing {
                     false
                 } else if is_floor {
                     true
                 } else {
-                    return Walk {
-                        links,
-                        stop: Stop::Need(Need::Epoch(cur)),
-                    };
+                    return Walk { links, stop: need };
                 }
             } else if let Some(c) = cut {
                 // The link must end exactly at the cut; a listed epoch that
@@ -744,10 +971,7 @@ impl<'a> Know<'a> {
                 } else if is_floor {
                     true
                 } else {
-                    return Walk {
-                        links,
-                        stop: Stop::Need(Need::Epoch(cur)),
-                    };
+                    return Walk { links, stop: need };
                 }
             } else {
                 true
@@ -758,6 +982,7 @@ impl<'a> Know<'a> {
                         epoch: cur,
                         cut,
                         lo: None,
+                        at: cut.map(|_| cut_at),
                     });
                     return Walk {
                         links,
@@ -769,12 +994,13 @@ impl<'a> Know<'a> {
                     epoch: cur,
                     cut,
                     lo,
+                    at: cut.map(|_| cut_at),
                 });
                 match lo {
                     None => {
                         return Walk {
                             links,
-                            stop: Stop::Need(Need::Epoch(cur)),
+                            stop: Stop::Need(Need::Epoch(cur, None)),
                         }
                     }
                     Some(l) if l <= 1 => {
@@ -783,10 +1009,24 @@ impl<'a> Know<'a> {
                             stop: Stop::Opener,
                         }
                     }
-                    Some(l) => cut = Some(l - 1),
+                    Some(l) => {
+                        cut = Some(l - 1);
+                        cut_at = self.existed_by(&objs);
+                        // An epoch known only from fetched objects would give
+                        // `u32::MAX`: no listing is newer, so `full_after` and
+                        // `absent_after` never hold below this cut and the
+                        // walk can only stop at `Need` (safe, but it would
+                        // never link). It cannot happen with a plan from
+                        // `plan_cell`: every fetched object (step or probe)
+                        // was notified (`Plan::known`) or listed this run.
+                        debug_assert!(
+                            cut_at != u32::MAX,
+                            "cut {l} - 1 set by epoch {cur} known only from fetched objects {objs:?}"
+                        );
+                    }
                 }
             }
-            match self.below(cur, floor) {
+            match self.below(cur, floor, cut_at) {
                 Err(need) => {
                     return Walk {
                         links,
@@ -827,16 +1067,32 @@ enum First {
     OpenerNewest,
 }
 
+/// Where a path stops short, and (below a cut) the round listings of its
+/// epoch must be newer than.
+#[derive(Clone, Copy)]
+struct Gap {
+    at: Pos,
+    after: Option<u32>,
+}
+
 enum Rebuilt {
     List(Vec<ListReq>),
     Objs(Vec<Obj>),
     Gone,
 }
 
-fn full_reqs(listed: &Listed, epoch: u64) -> Vec<ListReq> {
+/// The levels of `epoch` not yet listed from TXID 0 (in a round after
+/// `after`, when given).
+fn full_reqs(listed: &Listed, epoch: u64, after: Option<u32>) -> Vec<ListReq> {
     LEVELS
         .iter()
-        .filter(|&&level| !listed.covers(epoch, level, None))
+        .filter(|&&level| match after {
+            None => !listed.covers(epoch, level, None),
+            Some(a) => !listed
+                .levels
+                .get(&(epoch, level))
+                .is_some_and(|l| l.start_after.is_none() && l.full_round > a),
+        })
         .map(|&level| ListReq::Level {
             epoch,
             level,
@@ -863,7 +1119,12 @@ impl Planner<'_, '_> {
             dropped: Vec::new(),
             gap: None,
             last_l0: self.v.last_l0,
-            known: self.know.all().copied().collect(),
+            known: {
+                let mut k: Vec<Obj> = self.v.notified.to_vec();
+                k.sort();
+                k.dedup();
+                k
+            },
         }
     }
 
@@ -918,7 +1179,7 @@ impl Planner<'_, '_> {
             }
             Stop::Passed | Stop::Bottom => return self.chain_from_zero(Base::Resync),
             Stop::EmptyTop => return Decision::Park(ParkReason::AwaitingOpener),
-            Stop::Need(_) => return self.epoch_walk(c.epoch, top),
+            Stop::Need(need) => return self.epoch_walk(c.epoch, top, need),
         };
         let (steps, gap) = self.path(&up, Some(c), first);
         plan.steps = steps;
@@ -939,9 +1200,9 @@ impl Planner<'_, '_> {
                 if self.v.listed.epochs.is_none() {
                     reqs.push(ListReq::EpochDirs);
                 }
-                if let Need::Epoch(e) = need {
-                    reqs.extend(full_reqs(self.v.listed, e));
-                }
+                reqs.extend(self.need_reqs(need));
+                reqs.sort();
+                reqs.dedup();
                 return if reqs.is_empty() {
                     Decision::Park(ParkReason::Unproven)
                 } else {
@@ -961,7 +1222,7 @@ impl Planner<'_, '_> {
 
     /// Lists for an epoch change: the epochs, then every epoch between the
     /// cursor's and the top in full (from TXID 0).
-    fn epoch_walk(&self, floor: u64, top: u64) -> Decision {
+    fn epoch_walk(&self, floor: u64, top: u64, need: Need) -> Decision {
         let listed = self.v.listed;
         let mut reqs = Vec::new();
         if listed.epochs.is_none() {
@@ -972,9 +1233,12 @@ impl Planner<'_, '_> {
         epochs.extend(self.v.own_hint);
         for &e in epochs.range(floor + 1..=top) {
             if !self.know.absent(e) {
-                reqs.extend(full_reqs(listed, e));
+                reqs.extend(full_reqs(listed, e, None));
             }
         }
+        reqs.extend(self.need_reqs(need));
+        reqs.sort();
+        reqs.dedup();
         if reqs.is_empty() {
             Decision::Park(ParkReason::Unproven)
         } else {
@@ -982,8 +1246,27 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// The listings a walk stopped for: a stale one is listed again.
+    fn need_reqs(&self, need: Need) -> Vec<ListReq> {
+        let listed = self.v.listed;
+        match need {
+            Need::Dirs(after) => {
+                let fresh = match after {
+                    None => listed.epochs.is_some(),
+                    Some(a) => listed.epochs_after(a),
+                };
+                if fresh {
+                    Vec::new()
+                } else {
+                    vec![ListReq::EpochDirs]
+                }
+            }
+            Need::Epoch(e, after) => full_reqs(listed, e, after),
+        }
+    }
+
     /// The steps along the links (oldest first), and where a gap stops them.
-    fn path(&self, up: &[Link], cursor: Option<Pos>, first: First) -> (Vec<Step>, Option<Pos>) {
+    fn path(&self, up: &[Link], cursor: Option<Pos>, first: First) -> (Vec<Step>, Option<Gap>) {
         let mut steps = Vec::new();
         let mut pos = cursor;
         for (i, l) in up.iter().enumerate() {
@@ -1002,7 +1285,10 @@ impl Planner<'_, '_> {
                         steps.push(Step::Opener(f));
                         f.max
                     }
-                    None => return (steps, Some(Pos { epoch: e, txid: 0 })),
+                    None => {
+                        let at = Pos { epoch: e, txid: 0 };
+                        return (steps, Some(Gap { at, after: l.at }));
+                    }
                 },
                 (_, _, Some(p)) => p.txid,
                 (_, _, None) => 0,
@@ -1027,7 +1313,7 @@ impl Planner<'_, '_> {
                 None => objs.iter().any(|o| o.min > p.reach.saturating_add(1)),
             };
             if gap {
-                return (steps, Some(at));
+                return (steps, Some(Gap { at, after: l.at }));
             }
         }
         (steps, None)
@@ -1035,8 +1321,8 @@ impl Planner<'_, '_> {
 
     /// Gap handling: LIST until the run's rounds are spent, then plan to
     /// the gap and count the run; park once `gap_lists` runs failed.
-    fn finish(&self, mut plan: Plan, gap: Option<Pos>) -> Decision {
-        let Some(at) = gap else {
+    fn finish(&self, mut plan: Plan, gap: Option<Gap>) -> Decision {
+        let Some(Gap { at, after }) = gap else {
             if plan.steps.is_empty() && plan.probes.is_empty() {
                 return Decision::Idle;
             }
@@ -1050,7 +1336,7 @@ impl Planner<'_, '_> {
             plan.gap = prev;
             return Decision::Fetch(plan);
         }
-        let reqs = self.gap_reqs(at);
+        let reqs = self.gap_reqs(at, after);
         if !reqs.is_empty() {
             return Decision::List(reqs);
         }
@@ -1063,13 +1349,23 @@ impl Planner<'_, '_> {
 
     /// The gap LISTs for `at.epoch` (design §2.1): L1 and L9 in full; L0
     /// after the highest known L0 end at or below the gap (never an L1 or
-    /// L9 end), from 0 if none; then L0 in full.
-    fn gap_reqs(&self, at: Pos) -> Vec<ListReq> {
+    /// L9 end), from 0 if none; then L0 in full. Below a cut (`after`),
+    /// listings older than the cut's epoch can miss objects that landed in
+    /// this epoch before its successor restored (D10): those are listed
+    /// again, L0 in full.
+    fn gap_reqs(&self, at: Pos, after: Option<u32>) -> Vec<ListReq> {
         let listed = self.v.listed;
         let e = at.epoch;
+        let fresh = |level: u32| match after {
+            None => listed.covers(e, level, None),
+            Some(a) => listed
+                .levels
+                .get(&(e, level))
+                .is_some_and(|l| l.start_after.is_none() && l.full_round > a),
+        };
         let mut reqs: Vec<ListReq> = [1, SNAPSHOT_LEVEL]
             .into_iter()
-            .filter(|&level| !listed.covers(e, level, None))
+            .filter(|&level| !fresh(level))
             .map(|level| ListReq::Level {
                 epoch: e,
                 level,
@@ -1097,7 +1393,7 @@ impl Planner<'_, '_> {
                     start_after,
                 });
             }
-            Some(l) if l.start_after.is_some() => reqs.push(ListReq::Level {
+            Some(_) if !fresh(0) => reqs.push(ListReq::Level {
                 epoch: e,
                 level: 0,
                 start_after: None,
@@ -1112,7 +1408,7 @@ impl Planner<'_, '_> {
     /// the cursor reaches a full image.
     fn rebuild(&self, c: Pos) -> Rebuilt {
         let listed = self.v.listed;
-        let reqs = full_reqs(listed, c.epoch);
+        let reqs = full_reqs(listed, c.epoch, None);
         if !reqs.is_empty() {
             return Rebuilt::List(reqs);
         }
@@ -1139,7 +1435,7 @@ impl Planner<'_, '_> {
             let Some(&next) = cands.range(..low).next_back() else {
                 return Rebuilt::Gone;
             };
-            let reqs = full_reqs(listed, next);
+            let reqs = full_reqs(listed, next, None);
             if !reqs.is_empty() {
                 return Rebuilt::List(reqs);
             }
@@ -1855,10 +2151,11 @@ mod tests {
         // A full listing of the cursor's epoch ends at 15, not at the cut
         // (20) that epoch 2 continues from: celld skips it.
         let truth = [l0(1, 1, 10), l0(1, 11, 15), l0(2, 21, 30)];
+        // Epoch 1 listed after epoch 2 existed: its end is final.
         let mut listed = Listed::default();
+        answer(&mut listed, &truth, &full(2));
         answer(&mut listed, &truth, &[ListReq::EpochDirs]);
         answer(&mut listed, &truth, &full(1));
-        answer(&mut listed, &truth, &full(2));
         let plan = hand(Some(p(1, 10)), applies(&[l0(1, 11, 15)]), &[]);
         let got = prove1(&plan, &[], &listed, Some(2));
         assert!(got.resync);
@@ -1966,6 +2263,54 @@ mod tests {
                 Step::Apply(l0(3, 22, 30)),
             ]
         );
+    }
+
+    /// Found by `tests/plan_model.rs`. A full listing of the cursor's
+    /// epoch taken while it still owned the cell misses the tail that
+    /// recovery folds into it before the successor's CAS (D6, D10). Once
+    /// the successor's marker is listed, that stale listing must not show
+    /// epoch 2 "ending elsewhere" (a skipped late snapshot): the walk
+    /// would link the cut to epoch 1's image ending at the same TXID and
+    /// resync onto a state that never existed.
+    #[test]
+    fn stale_full_listing_never_skips_an_epoch_below_a_later_cut() {
+        let e1 = o(1, 1, 1, 7);
+        let (a, b) = (l0(2, 1, 3), l0(2, 4, 6));
+        let tail = o(2, 1, 3, 7);
+        let m = l0(3, 8, 8);
+        let mut c = v(Some(p(2, 3)), &[b]);
+        // Listed while epoch 2 owned the cell.
+        answer(&mut c.listed, &[e1, a, b], &full(2));
+        // Takeover: recovery folds 3-7 into epoch 2, epoch 3 restores to 7.
+        let truth = [e1, a, b, tail, m];
+        c.own_hint = Some(3);
+        c.parked = Some(ParkReason::Unproven);
+        let plan = fetch(c.drive(&truth));
+        assert!(
+            !plan.steps.contains(&Step::Opener(e1)),
+            "phantom resync: {plan:?}"
+        );
+        let mut fetched = data(&[b, tail, e1]);
+        fetched.extend(markers(&[m]));
+        let got = prove1(&plan, &fetched, &c.listed, Some(3));
+        assert!(!got.resync);
+        assert_eq!(got.head, Some(p(3, 8)), "{got:?}");
+        assert_eq!(
+            got.steps,
+            vec![Step::Apply(b), Step::Apply(tail), Step::Marker(m)]
+        );
+        // The same stale knowledge handed to the proof directly: the cut
+        // from epoch 3 must not skip epoch 2.
+        let mut listed = Listed::default();
+        answer(&mut listed, &[e1, a, b], &full(2));
+        answer(&mut listed, &truth, &[ListReq::EpochDirs]);
+        answer(&mut listed, &truth, &full(3));
+        answer(&mut listed, &truth, &full(1));
+        let mut plan = hand(None, vec![Step::Opener(e1), Step::Apply(m)], &[]);
+        plan.base = Base::Resync;
+        plan.known = vec![];
+        let got = prove1(&plan, &fetched, &listed, Some(3));
+        assert_eq!(got.steps, vec![], "{got:?}");
     }
 
     #[test]
