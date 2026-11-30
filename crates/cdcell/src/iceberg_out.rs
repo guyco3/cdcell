@@ -734,7 +734,10 @@ fn unique_file_prefix() -> String {
     )
 }
 
-fn to_batch(schema: &Arc<arrow_schema::Schema>, rows: &[&OutRow]) -> Result<RecordBatch> {
+pub(crate) fn to_batch(
+    schema: &Arc<arrow_schema::Schema>,
+    rows: &[&OutRow],
+) -> Result<RecordBatch> {
     let cols: Vec<ArrayRef> = schema
         .fields()
         .iter()

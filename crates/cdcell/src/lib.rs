@@ -13,6 +13,7 @@ pub mod emit;
 pub mod iceberg_out;
 pub mod intake;
 pub mod keys;
+pub mod lake;
 pub mod metrics;
 pub mod out;
 pub mod pipeline;
