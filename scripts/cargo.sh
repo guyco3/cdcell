@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
 # Run cargo in a container (the host has no C toolchain): celld's Rust
 # version plus clippy/rustfmt (scripts/rust-dev.Dockerfile, built on first
-# use). Mounts ~/dev so the celld path dependency (../celld/crates/ltx)
-# resolves. Usage: scripts/cargo.sh test
+# use). Works from any checkout or worktree: the repo's parent directory is
+# mounted at /work and cargo runs in /work/<repo dir name>, so an optional
+# local [patch] in .cargo/config.toml pointing at ../celld still resolves.
+# The target dir lives in a per-checkout volume (cdcell-target-<dir name>)
+# so worktrees don't invalidate each other's builds; the cargo registry and
+# git caches are shared. Usage: scripts/cargo.sh test --workspace
 # RUST_NET=cdcell-e2e_fleet joins the e2e network (to run against the stack).
 set -euo pipefail
-DEV="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPTS/.." && pwd)"
+PARENT="$(dirname "$REPO")"
+NAME="$(basename "$REPO")"
 IMAGE="${RUST_IMAGE:-cdcell/rust-dev:1.98.1}"
 if [ -z "${RUST_IMAGE:-}" ] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  docker build -q -t "$IMAGE" -f "$(dirname "$0")/rust-dev.Dockerfile" "$(dirname "$0")" >/dev/null
+  docker build -q -t "$IMAGE" -f "$SCRIPTS/rust-dev.Dockerfile" "$SCRIPTS" >/dev/null
 fi
 exec docker run --rm -i \
-  -v "$DEV:/work" -w /work/cdcell \
+  -v "$PARENT:/work" -w "/work/$NAME" \
   -v cdcell-cargo-registry:/usr/local/cargo/registry \
-  -v cdcell-target:/work/cdcell/target \
+  -v cdcell-cargo-git:/usr/local/cargo/git \
+  -v "cdcell-target-$NAME:/work/$NAME/target" \
   -e CARGO_TERM_COLOR=never ${CDCELL_TEST_LOG:+-e CDCELL_TEST_LOG="$CDCELL_TEST_LOG"} \
   ${RUST_NET:+--network "$RUST_NET"} \
   "$IMAGE" cargo "$@"

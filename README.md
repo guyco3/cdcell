@@ -55,15 +55,29 @@ Details, deviations from the design, and open items:
 
 ## Build
 
-The Rust workspace depends on celld's `celld-ltx` crate by path
-(`../celld/crates/ltx`), so check out celld next to this repo. Builds run in a
-container (`scripts/cargo.sh`: celld's Rust version plus clippy/rustfmt,
-`scripts/rust-dev.Dockerfile`, built automatically on first use):
+The Rust workspace depends on celld's `celld-ltx` crate as a git dependency
+pinned to a celld release tag (`Cargo.toml`, currently `v0.6.3`); cargo fetches
+it from GitHub, so no celld checkout is needed. To build against a local celld
+checkout instead (co-developing both), add a gitignored `.cargo/config.toml`:
+
+```toml
+[patch."https://github.com/denoland/celld"]
+celld-ltx = { path = "../celld/crates/ltx" }
+```
+
+Builds run in a container (`scripts/cargo.sh`: celld's Rust version plus
+clippy/rustfmt, `scripts/rust-dev.Dockerfile`, built automatically on first
+use). It works from any checkout or worktree: it mounts the repo's parent
+directory (so a `../celld` patch still resolves) and keeps `target/` in a
+per-checkout Docker volume (`cdcell-target-<dir name>`):
 
 ```sh
-scripts/cargo.sh build -p cdcell
-scripts/cargo.sh test -p cdcell-core     # decoder property test + real celld fixture
+scripts/cargo.sh build --workspace --locked
+scripts/cargo.sh test --workspace --locked   # decoder property test + real celld fixture
 ```
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `clippy -D warnings`
+and `test --locked` in `rust:1.98.1-bookworm` on every pull request.
 
 ## Run
 
