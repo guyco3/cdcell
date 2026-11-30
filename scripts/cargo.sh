@@ -13,7 +13,7 @@ SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPTS/.." && pwd)"
 PARENT="$(dirname "$REPO")"
 NAME="$(basename "$REPO")"
-IMAGE="${RUST_IMAGE:-cdcell/rust-dev:1.98.1}"
+IMAGE="${RUST_IMAGE:-cdcell/rust-dev:1.98.1-lld}"
 if [ -z "${RUST_IMAGE:-}" ] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -q -t "$IMAGE" -f "$SCRIPTS/rust-dev.Dockerfile" "$SCRIPTS" >/dev/null
 fi
