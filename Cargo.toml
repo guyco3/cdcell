@@ -7,9 +7,13 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# celld's LTX crate: decoding, bundles, epoch chains. Path for local
-# development next to a celld checkout; switch to the git tag for CI.
-celld-ltx = { path = "../celld/crates/ltx", default-features = false }
+# celld's LTX crate: decoding, bundles, epoch chains. Pinned to the celld
+# release cdcell is tested against (keep in step with CELLD_IMAGE in e2e/).
+# To build against a local celld checkout instead, put this in
+# .cargo/config.toml (gitignored):
+#   [patch."https://github.com/denoland/celld"]
+#   celld-ltx = { path = "../celld/crates/ltx" }
+celld-ltx = { git = "https://github.com/denoland/celld", tag = "v0.6.3", default-features = false }
 # Must match celld-ltx's rusqlite (0.31): libsqlite3-sys links one SQLite.
 rusqlite = { version = "0.31", features = ["bundled"] }
 thiserror = "1"

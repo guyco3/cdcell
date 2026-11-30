@@ -647,6 +647,7 @@ dependencies = [
 [[package]]
 name = "celld-ltx"
 version = "0.0.0"
+source = "git+https://github.com/denoland/celld?tag=v0.6.3#8702f6d186c77698dbfb30cf29e3b1922a88f008"
 dependencies = [
  "async-trait",
  "bytes",
