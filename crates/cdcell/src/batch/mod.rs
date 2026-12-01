@@ -6,7 +6,10 @@
 //! Built up across the PR stack (docs/batch-implementation-plan.md); the
 //! streaming pipeline stays in place until it is removed.
 
+pub mod budget;
+pub mod cell;
 pub mod chain;
 pub mod obj;
 pub mod partition;
 pub mod plan;
+pub mod state;

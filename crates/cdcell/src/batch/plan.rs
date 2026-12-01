@@ -268,7 +268,8 @@ pub struct Plan {
 }
 
 /// Why a cell stops for now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ParkReason {
     /// The same gap stayed open after `CDCELL_GAP_LISTS` runs of LISTs (or
     /// the chain has no full image at all). Resumes on a later epoch's
@@ -285,7 +286,7 @@ pub enum ParkReason {
 
 /// A gap that LISTs did not close: where the path stops, and in how many
 /// runs it was listed for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GapMemo {
     pub at: Pos,
     pub lists: u32,
