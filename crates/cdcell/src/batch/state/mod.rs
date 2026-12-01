@@ -154,8 +154,11 @@ impl From<SizedObj> for (u64, u32, u64, u64, u64) {
 /// carries between runs, and how to restore its pages.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellCkpt {
-    /// The committed `(epoch, txid)`.
-    pub cursor: Pos,
+    /// The committed `(epoch, txid)`; `None` for a cell seen but not yet
+    /// started (it parked on first sight, so only its park and gap
+    /// state are kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Pos>,
     /// The highest L0 end (or marker) known at or below the cursor, in the
     /// cursor's epoch: the safe `StartAfter` (`CellView::last_l0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

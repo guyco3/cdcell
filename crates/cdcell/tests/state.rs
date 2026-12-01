@@ -48,7 +48,7 @@ fn obj(epoch: u64, level: u32, min: u64, max: u64) -> Obj {
 
 fn ck(txid: u64) -> CellCkpt {
     CellCkpt {
-        cursor: pos(1, txid),
+        cursor: Some(pos(1, txid)),
         last_l0: Some(pos(1, txid)),
         ..Default::default()
     }
@@ -484,7 +484,7 @@ async fn lease_release_lets_the_next_run_in() {
 async fn checkpoint_round_trips_last_l0_gap_parked() {
     let c = Checkpoint::new(Store::memory(), 3, SegLimits::default());
     let full = CellCkpt {
-        cursor: pos(4, 300),
+        cursor: Some(pos(4, 300)),
         last_l0: Some(pos(4, 256)),
         gap: Some(GapMemo {
             at: pos(4, 300),
@@ -495,10 +495,20 @@ async fn checkpoint_round_trips_last_l0_gap_parked() {
         replay: vec![obj(4, 0, 201, 256), obj(4, 1, 257, 300)],
     };
     let bare = CellCkpt {
-        cursor: pos(1, 1),
+        cursor: Some(pos(1, 1)),
+        ..Default::default()
+    };
+    let first_sight = CellCkpt {
+        cursor: None,
+        gap: Some(GapMemo {
+            at: pos(0, 0),
+            lists: 1,
+        }),
+        parked: Some(ParkReason::AwaitingOpener),
         ..Default::default()
     };
     let mut ch = changes([
+        ("Shop:first".into(), Some(first_sight)),
         ("Shop:a".into(), Some(full.clone())),
         ("Shop:b".into(), Some(bare.clone())),
     ]);
@@ -524,12 +534,12 @@ async fn checkpoint_round_trips_last_l0_gap_parked() {
         .chain(["Shop:none".to_string()])
         .collect();
     let got = c.get(&names).await.unwrap();
-    assert_eq!(got.len(), 4);
+    assert_eq!(got.len(), 5);
     for (k, v) in &ch {
         assert_eq!(&got[k], v.as_ref().unwrap(), "{k}");
     }
     let m = c.manifest().await.unwrap().unwrap();
-    assert_eq!((m.seq, m.partition, m.cells()), (1, 3, 4));
+    assert_eq!((m.seq, m.partition, m.cells()), (1, 3, 5));
 }
 
 #[tokio::test]

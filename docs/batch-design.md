@@ -486,7 +486,7 @@ version doubles as the version of the state layout as a whole.
 **Compact encodings.** A position is `[epoch, txid]`, an object is
 `[epoch, level, min, max]`, and a keyed object with its size (keys files,
 pending) is `[epoch, level, min, max, size]`. A cell checkpoint is
-`{cursor, last_l0?, gap?: {at, lists}, parked?: "hole"|"awaiting_opener"|"unproven",
+`{cursor? (absent: parked on first sight), last_l0?, gap?: {at, lists}, parked?: "hole"|"awaiting_opener"|"unproven",
 snapshot?: pos, replay?: [obj]}`. Absent fields are omitted.
 
 **Seq allocation.** Plan lists `_cdcell/batches/` once, `StartAfter` the
