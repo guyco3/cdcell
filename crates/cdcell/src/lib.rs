@@ -9,6 +9,7 @@
 
 pub mod batch;
 pub mod capture;
+pub mod clock;
 pub mod emit;
 pub mod iceberg_out;
 pub mod intake;

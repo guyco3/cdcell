@@ -16,7 +16,7 @@ arrow-schema = "58"
 arrow-buffer = "58"
 parquet = "58"
 async-nats = "=0.50.0"
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.12", default-features = false, features = ["aws", "fs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +30,8 @@ bytes = "1"
 async-trait = "0.1"
 thiserror.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+url = "2"
+zstd = "0.13"
 
 [dev-dependencies]
 celld-ltx.workspace = true

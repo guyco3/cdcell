@@ -12,6 +12,8 @@
 
 #![allow(dead_code)] // each test file uses part of the kit
 
+pub mod store;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

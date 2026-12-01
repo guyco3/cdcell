@@ -253,7 +253,7 @@ impl Runner {
 
     /// The type-1 view of the change log equals the lineage at the cursor.
     fn assert_type1(&self) {
-        let c = self.ckpt.as_ref().expect("a cursor").cursor;
+        let c = self.ckpt.as_ref().and_then(|c| c.cursor).expect("a cursor");
         let kit = self.kit();
         let want = kit
             .history(&self.cell)
@@ -263,7 +263,7 @@ impl Runner {
     }
 
     fn cursor(&self) -> Pos {
-        self.ckpt.as_ref().expect("cursor").cursor
+        self.ckpt.as_ref().and_then(|c| c.cursor).expect("cursor")
     }
 
     fn head(&self) -> Pos {
