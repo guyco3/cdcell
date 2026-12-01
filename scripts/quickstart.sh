@@ -87,7 +87,7 @@ EOF
 
 cdcell itself is not running: start the batch job with
   CDCELL=1 scripts/quickstart.sh up
-(its first build compiles cdcell from source: ~10-20 min on a laptop)
+(its first build compiles cdcell from source: ~11 min on a laptop)
 EOF
   else
     echo

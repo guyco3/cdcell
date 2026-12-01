@@ -15,12 +15,14 @@ scripts/quickstart.sh query         # DuckDB: change logs, current state, histor
 scripts/quickstart.sh down          # stop and delete everything
 ```
 
-> **Status.** The batch runner (`cdcell run` on an interval) is still being
-> built (v1 PRs 5-7). Until it lands, the `cdcell` service is behind a
-> compose profile. `up` starts everything around it. `CDCELL=1
-> scripts/quickstart.sh up` builds and starts it. See
-> [The cdcell run environment](#the-cdcell-run-environment) for the contract
-> the service is wired to.
+> **Status.** The batch runner (`cdcell run` repeating every
+> `CDCELL_RUN_INTERVAL`, v1 PRs 5-7) is still being built, so the `cdcell`
+> service is behind a compose profile. `up` starts everything around it.
+> `CDCELL=1 scripts/quickstart.sh up` builds and starts it. Today's
+> `cdcell run` (the streaming runner) already works end to end in this
+> stack. It commits every `CDCELL_COMMIT_INTERVAL_S` (60 s). The service is
+> wired to the contract in
+> [The cdcell run environment](#the-cdcell-run-environment).
 
 ## What runs
 
@@ -94,7 +96,7 @@ object per write pass. Level `0001` holds folds of 16 captures.
 **3. Silver.** Start cdcell:
 
 ```sh
-CDCELL=1 scripts/quickstart.sh up      # first time: compiles cdcell (10-20 min)
+CDCELL=1 scripts/quickstart.sh up      # first time: compiles cdcell (~11 min at -j 2)
 scripts/quickstart.sh logs cdcell
 ```
 
@@ -165,6 +167,8 @@ Measured on Docker Desktop (arm64, 3.8 GiB VM) with loadgen running:
 | nats | ~8 MiB |
 | loadgen | ~2 MiB |
 | **always-on total** | **~350-410 MiB** |
+| cdcell (streaming runner, during a commit) | 15-60 MiB |
+| **with cdcell** | **~540 MiB** |
 
 The limits add up to about 1.4 GiB for the always-on set. With `cdcell`
 (512m) and a DuckDB query (512m), the total stays under 2.5 GiB, which fits
