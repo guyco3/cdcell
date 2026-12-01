@@ -1,0 +1,320 @@
+# cdcell quickstart: the whole pipeline on one laptop, Docker only.
+# Run it with scripts/quickstart.sh (docs/quickstart.md), not directly.
+#
+#   loadgen ─► celld (1 node, demo Worker "shop")
+#                │ writes per-cell LTX objects
+#                ▼
+#   minio  bucket celld   cells/**/*.ltx          BRONZE  (celld's own bucket)
+#                │ bucket notification (cells/ *.ltx)
+#                ▼
+#   nats   JetStream stream CELLD, subject celld.objects
+#                │
+#   cdcell run, every CDCELL_RUN_INTERVAL (profile `cdcell`)
+#                │ Iceberg commits through the REST catalog
+#                ▼
+#   lakekeeper (+ postgres)  warehouse cdc → minio bucket lake   SILVER (change logs)
+#                │
+#   duckdb  ATTACH the catalog; SCD1 / SCD2 views              GOLD
+#
+# One MinIO hosts all three buckets (celld, lake, cdcell-state) to save
+# memory; in production they are separate buckets, usually separate accounts.
+#
+# Host ports (chosen not to clash with e2e/, override with QS_*_PORT):
+#   8480 Worker (celld)   9400 MinIO S3   9401 MinIO console   8481 Lakekeeper (UI /ui)
+#   8422 NATS monitoring
+#
+# Memory: every service has a mem_limit; the always-on set stays under
+# ~1.6 GiB, with cdcell and a DuckDB query under ~2.6 GiB (docs/quickstart.md).
+
+name: cdcell-quickstart
+
+x-minio-creds: &minio-creds
+  MINIO_ROOT_USER: minioadmin
+  MINIO_ROOT_PASSWORD: minioadmin
+
+x-aws-creds: &aws-creds
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin
+  AWS_REGION: us-east-1
+
+# celld v0.6.3 from its release binaries, plus esbuild for `celld deploy`
+# (deploy/quickstart/celld.Dockerfile). Shared by the node and the deploy
+# init; the second build is a cache hit.
+x-celld-image: &celld-image
+  image: cdcell-quickstart/celld:v0.6.3
+  build:
+    context: ./deploy/quickstart
+    dockerfile: celld.Dockerfile
+
+x-tools: &tools
+  image: natsio/nats-box:0.18.1
+  mem_limit: 64m
+  restart: "no"
+
+x-lakekeeper-env: &lakekeeper-env
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+  LAKEKEEPER__PG_ENCRYPTION_KEY: quickstart-only-not-a-secret
+  RUST_LOG: info
+
+services:
+  # ---- source side: broker, storage, celld ----------------------------
+
+  nats:
+    image: nats:2.10.29-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    environment:
+      GOMEMLIMIT: 96MiB
+    mem_limit: 128m
+    ports: ["${QS_NATS_MON_PORT:-8422}:8222"]
+    volumes: ["nats:/data"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      retries: 30
+
+  nats-init:
+    <<: *tools
+    entrypoint: ["/bin/sh", "/init/nats-init.sh"]
+    volumes: ["./deploy/quickstart/init:/init:ro"]
+    depends_on:
+      nats: { condition: service_healthy }
+
+  # MinIO no longer publishes images (e2e/minio builds it from source, which
+  # takes minutes and GBs). The Bitnami legacy build is a pinned, multi-arch,
+  # stock MinIO (with `mc`) that pulls in seconds. Nothing custom is needed:
+  # bucket notifications to NATS JetStream are built into MinIO.
+  minio:
+    image: &minio-image bitnamilegacy/minio:2025.7.23-debian-12-r5
+    environment:
+      <<: *minio-creds
+      MINIO_DATA_DIR: /bitnami/minio/data
+      MINIO_BROWSER: "on"
+      MINIO_CONSOLE_PORT_NUMBER: "9001"
+      GOMEMLIMIT: 256MiB
+      # Bucket notifications → JetStream (target ID CDCELL). queue_dir keeps
+      # events on disk while NATS is unreachable instead of dropping them.
+      MINIO_NOTIFY_NATS_ENABLE_CDCELL: "on"
+      MINIO_NOTIFY_NATS_ADDRESS_CDCELL: nats:4222
+      MINIO_NOTIFY_NATS_SUBJECT_CDCELL: celld.objects
+      MINIO_NOTIFY_NATS_JETSTREAM_CDCELL: "on"
+      MINIO_NOTIFY_NATS_QUEUE_DIR_CDCELL: /bitnami/minio/data/.minio-events
+      MINIO_NOTIFY_NATS_QUEUE_LIMIT_CDCELL: "100000"
+    mem_limit: 384m
+    ports:
+      - "${QS_S3_PORT:-9400}:9000"
+      - "${QS_CONSOLE_PORT:-9401}:9001"
+    volumes: ["minio:/bitnami/minio/data"]
+    depends_on:
+      nats-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      retries: 30
+
+  minio-init:
+    image: *minio-image
+    entrypoint: ["/bin/bash", "/init/minio-init.sh"]
+    environment: *minio-creds
+    mem_limit: 128m
+    restart: "no"
+    volumes: ["./deploy/quickstart/init:/init:ro"]
+    depends_on:
+      minio: { condition: service_healthy }
+
+  celld-deploy:
+    <<: *celld-image
+    entrypoint: ["/bin/sh", "/init/deploy-worker.sh"]
+    environment: *aws-creds
+    mem_limit: 256m
+    restart: "no"
+    volumes:
+      - "./deploy/quickstart/init:/init:ro"
+      - "./e2e/worker/shop:/worker:ro"
+    depends_on:
+      minio-init: { condition: service_completed_successfully }
+
+  celld:
+    <<: *celld-image
+    hostname: celld
+    restart: on-failure          # a self-fenced node exits 3 (e.g. after the Mac slept); restart it
+    command:
+      - --bucket
+      - s3://celld
+      - --endpoint
+      - http://minio:9000
+      - --region
+      - us-east-1
+      - --listen
+      - 0.0.0.0:8080
+      - --internal-listen
+      - 0.0.0.0:8081
+      - --advertise
+      - celld:8081
+    environment:
+      <<: *aws-creds
+      CELLD_NODE: celld
+      CELLD_WATCH: /var/lib/celld/state
+      # Settings for visible freshness on a demo (batch-design §5):
+      #   bucket durability: one node has no followers, so every write is
+      #     acknowledged by the bucket and lands as a per-cell L0 at once
+      #   idle eviction: an idle shop is folded and evicted after 30 s
+      #   small compaction threshold: busy shops fold every 16 captures
+      CELLD_DURABILITY: bucket
+      CELLD_IDLE_EVICT_S: "30"
+      CELLD_LTX_COMPACTION_MIN_TXIDS: "16"
+      CELLD_LTX_COMPACTION_MIN_MB: "4"
+      # Single node: do not wait for fleet capacity before serving.
+      CELLD_READY_FLEET_GATE_MS: "0"
+      CELLD_TOKIO_THREADS: "2"
+      CELLD_LOCAL_CACHE_MAX_BYTES: "268435456"
+      # Epoch GC stays off (the default): cdcell needs every epoch.
+    mem_limit: 512m
+    ports: ["${QS_WORKER_PORT:-8480}:8080"]
+    volumes: ["celld:/var/lib/celld"]
+    depends_on:
+      celld-deploy: { condition: service_completed_successfully }
+
+  loadgen:
+    <<: *tools
+    entrypoint: ["/bin/sh", "/init/loadgen.sh"]
+    environment:
+      LOAD_URL: http://celld:8080
+      LOAD_SHOPS: ${LOAD_SHOPS:-8}
+      LOAD_COUNT: ${LOAD_COUNT:-0}
+      LOAD_INTERVAL: ${LOAD_INTERVAL:-0.5}
+    mem_limit: 32m
+    volumes: ["./deploy/quickstart/init:/init:ro"]
+    depends_on: [celld]
+
+  # ---- lake side: Iceberg REST catalog ---------------------------------
+
+  lakekeeper-db:
+    image: postgres:17.11-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=40"]
+    mem_limit: 192m
+    volumes: ["lakekeeper-db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    command: ["migrate"]
+    environment: *lakekeeper-env
+    mem_limit: 128m
+    restart: "no"
+    depends_on:
+      lakekeeper-db: { condition: service_healthy }
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    command: ["serve"]
+    environment: *lakekeeper-env
+    mem_limit: 192m
+    ports: ["${QS_CATALOG_PORT:-8481}:8181"]
+    depends_on:
+      lakekeeper-migrate: { condition: service_completed_successfully }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      retries: 30
+
+  lakekeeper-init:
+    <<: *tools
+    entrypoint: ["/bin/sh", "/init/lakekeeper-init.sh"]
+    environment:
+      LAKEKEEPER_URL: http://lakekeeper:8181
+      LAKE_ACCESS_KEY: minioadmin
+      LAKE_SECRET_KEY: minioadmin
+    volumes: ["./deploy/quickstart/init:/init:ro"]
+    depends_on:
+      lakekeeper: { condition: service_healthy }
+
+  # ---- cdcell (profile `cdcell`) ---------------------------------------
+  # Runs `cdcell run`, repeating a batch every CDCELL_RUN_INTERVAL. Gated
+  # behind a profile until the batch runner lands; the env contract it is
+  # wired to is listed in docs/quickstart.md ("cdcell run environment").
+
+  cdcell:
+    profiles: ["cdcell"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    image: ${CDCELL_IMAGE:-cdcell-quickstart/cdcell:local}
+    command: ["run"]
+    restart: on-failure
+    environment:
+      RUST_LOG: ${CDCELL_LOG:-info}
+      # schedule
+      CDCELL_RUN_INTERVAL: ${CDCELL_RUN_INTERVAL:-1m}
+      CDCELL_COMMIT_INTERVAL_S: "60"
+      # broker: the JetStream stream MinIO publishes into
+      CDCELL_NATS_URL: nats://nats:4222
+      CDCELL_STREAM: CELLD
+      CDCELL_SUBJECT: celld.objects
+      CDCELL_CONSUMER: cdcell
+      # source: the celld bucket (read only)
+      CDCELL_SOURCE_ENDPOINT: http://minio:9000
+      CDCELL_SOURCE_BUCKET: celld
+      CDCELL_SOURCE_PREFIX: ""
+      CDCELL_SOURCE_ACCESS_KEY: minioadmin
+      CDCELL_SOURCE_SECRET_KEY: minioadmin
+      CDCELL_SOURCE_REGION: us-east-1
+      # state: cdcell's private prefix
+      CDCELL_STATE_URL: s3://cdcell-state/_cdcell/
+      CDCELL_STATE_ENDPOINT: http://minio:9000
+      CDCELL_STATE_BUCKET: cdcell-state
+      CDCELL_STATE_PREFIX: _cdcell/
+      CDCELL_STATE_ACCESS_KEY: minioadmin
+      CDCELL_STATE_SECRET_KEY: minioadmin
+      CDCELL_STATE_REGION: us-east-1
+      # catalog + lake (Lakekeeper vends lake credentials; the static
+      # CDCELL_LAKE_* fallback is for catalogs that do not)
+      CDCELL_CATALOG: http://lakekeeper:8181/catalog
+      CDCELL_WAREHOUSE: cdc
+      CDCELL_LAKE_ENDPOINT: http://minio:9000
+      CDCELL_LAKE_REGION: us-east-1
+      CDCELL_LAKE_ACCESS_KEY: minioadmin
+      CDCELL_LAKE_SECRET_KEY: minioadmin
+      CDCELL_LAKE_PATH_STYLE: "true"
+      # small machine
+      CDCELL_PARTITIONS: "4"
+      CDCELL_MEMORY_MB: "256"
+      CDCELL_TAIL: "off"
+      CDCELL_METRICS_ADDR: 0.0.0.0:9464
+    mem_limit: 512m
+    ports: ["${QS_METRICS_PORT:-9464}:9464"]
+    depends_on:
+      nats-init: { condition: service_completed_successfully }
+      minio-init: { condition: service_completed_successfully }
+      celld-deploy: { condition: service_completed_successfully }
+      lakekeeper-init: { condition: service_completed_successfully }
+
+  # ---- query (run on demand by scripts/quickstart.sh query) ------------
+
+  duckdb:
+    profiles: ["query"]
+    image: duckdb/duckdb:1.5.6
+    entrypoint: ["/duckdb"]
+    environment:
+      HOME: /home/duckdb
+    mem_limit: 512m
+    volumes:
+      - "./deploy/quickstart/sql:/sql:ro"
+      - "duckdb-home:/home/duckdb"     # caches the iceberg/httpfs extensions
+    depends_on:
+      lakekeeper-init: { condition: service_completed_successfully }
+
+volumes:
+  nats: {}
+  minio: {}
+  celld: {}
+  lakekeeper-db: {}
+  duckdb-home: {}

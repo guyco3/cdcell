@@ -51,6 +51,8 @@ Details, deviations from the design, and open items:
 | `crates/cdcell-core` | No-I/O library: LTX/bundle decoding, SQLite page → row diffs, V8 KV values |
 | `crates/cdcell` | The service: intake, per-cell pipeline, Iceberg output, commits, recovery, metrics |
 | `deploy/iam/celld-read-policy.json` | Least-privilege read policy for the celld bucket |
+| `scripts/quickstart.sh`, `compose.quickstart.yml`, `deploy/quickstart/` | **One-command local demo, Docker only:** celld → bucket → cdcell → Iceberg (Lakekeeper) → DuckDB ([docs/quickstart.md](docs/quickstart.md)) |
+| `Dockerfile` | The cdcell runtime image (non-root, `ENTRYPOINT ["cdcell"]`) |
 | `e2e/` | Local 3-node celld fleet + MinIO + NATS + Lakekeeper + ClickHouse, gates and tests |
 
 ## Build
