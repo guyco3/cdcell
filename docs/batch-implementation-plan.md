@@ -137,7 +137,8 @@ _cdcell/batches/<seq>/p<k>.keys.json        keys + frozen from-cursors, create-o
 _cdcell/batches/<seq>/p<k>.keys.merged      marker: merged into a later seq
 _cdcell/batches/<seq>/p<k>.json             staged result (files with spec/schema id), create-only
 _cdcell/batches/<seq>/commit.json           create-only {partitions: {k: sha256(p<k>.json)}, fence_new_id}
-_cdcell/p<k>/checkpoint.json                ETag CAS {seq, cells{cursor, last_l0, gap, parked, snapshot, replay}}
+_cdcell/p<k>/checkpoint.json                ETag CAS manifest {seq, segments[{lo, name, cells, bytes}], retired} (design §3.5)
+_cdcell/p<k>/ckpt/<lo>-<seq>-<h16>.zst      immutable zstd segments: sorted [cell, {cursor, last_l0, gap, parked, snapshot, replay}]
 _cdcell/p<k>/pending.json                   ETag CAS {seq, keys}
 _cdcell/schemas/<ns.table>/registry.json    CAS counter, fingerprint → version
 snapshots/<urlenc(cell)>/<epoch:020>-<txid:020>.zst
@@ -220,6 +221,15 @@ Tests first: `list_after_skips_keys_at_or_before_and_sorts`, `list_dirs_paginate
 `registry_same_fingerprint_concurrent_gets_one_version`, `registry_retries_on_cas_conflict`,
 `lease_acquire_when_expired`, `lease_never_taken_while_unexpired`, `lease_renew_fails_after_takeover`,
 `faulty_store_injects_by_op_and_key_glob`, `faulty_store_records_op_order`.
+
+As built (PR 3): `source.rs` gained `Store::new`, `from_url` (s3/file/memory), `list_after`, `list_dirs`,
+`get_range`, `put_new_v`/`put_if_v` (they return the new ETag). `clock.rs` holds `now_us`/`now_ms`/`use_test_clock`
+(re-exported from `pipeline`). `batch/state/{mod,ckpt,snapshot}.rs`: `State` (layout, `allocate_seq`/`run_plans_after`,
+run plan, keys files + merged marker, staged `p<k>.json` bytes, `commit.json`, `update_pending`), `Lease`
+(`try_acquire`/`acquire`/`check`/`renew`/`release`), `Checkpoint` (segmented: `get`, `scan`, `update`), `snapshot::*`.
+`Pos`, `Obj`, `GapMemo`, `ParkReason` are now serde types. Deferred from the original list: the schema registry
+(`batch/registry.rs`, needed by PR 7 stage), `batch_caps_from_env` (PR 7), and streaming snapshot read/write
+(whole image in memory for now).
 
 ### PR 4 `batch/4-lake-seam`: Lake trait, MemLake, layout
 Files: `lake/{mod,layout,mem}.rs`, `iceberg_out.rs` visibility.

@@ -94,7 +94,8 @@ independently.
 `partition = hash(cell_id) mod P` over a 32-bit hash range, P a power of two
 (default 16). Partitions are the unit of planning, GETs, decoding and
 staging data files. Each has:
-- a checkpoint shard (`_cdcell/p<k>/checkpoint.json`): cell → cursor,
+- a segmented checkpoint (manifest `_cdcell/p<k>/checkpoint.json` plus
+  immutable segments, §3.5): cell → cursor,
   durable boundary and snapshot keys (§2.3; journal keys with the tail on);
 - a pending set (`_cdcell/p<k>/pending.json`): keys of parked or failed
   cells, carried to the next run (with the tail on, also the bundle rows
@@ -424,7 +425,7 @@ cdcell commit               read every p<k>.json; one atomic commit with the fen
 | Before the commit (any error, crash) | The batch did not happen. The next plan merges its keys files and plans again from the checkpoint cursors with a new seq. Its staged files are orphans (`cdcell maintain` removes them, §6.3). |
 | Commit ambiguous (timeout, 5xx), or any 409 | Reload the fence head. Equal to our fixed new id (from `commit.json`) → committed, finish. Still our expected id → the 409 was another table (sequence number, from `maintain` or a customer's compaction): reload the tables, rebuild only the snapshot and manifest list over the new parent, reusing the staged files and manifests; retry with jitter (after an ambiguous outcome, resend). Anything else → another run took the fence: stop. So an ambiguous commit that lands late, followed by a resend that gets 409, is still committed. |
 | After the commit, before the checkpoint | On start, roll forward: the fence head summary (`cdcell.batch`, or `cdcell.last-batch` after a take) names the last committed seq; finish it from its `commit.json` only, never from table snapshot summaries (which `maintain` expires) or from `p<k>.json` files not listed there. |
-| Stale finisher | Checkpoint shards are written with ETag CAS and carry the last seq; a shard is never overwritten with a lower seq. Pending sets are CAS too. |
+| Stale finisher | Checkpoint manifests are written with ETag CAS and carry the last seq; a manifest is never overwritten by an equal or lower seq (§3.5). Pending sets are CAS too, with the same seq rule. |
 | One cell fails (unreadable object, transient error) | The cell is left out with its cursor unchanged and none of its rows staged, logged and counted, and its keys go to the pending set for the next run. Other cells continue. |
 
 Result: **each batch is committed exactly once**, batches commit in seq
@@ -453,6 +454,102 @@ Verified on Lakekeeper 0.15.0:
   `CatalogCommitConflicts` and no table changes;
 - a sequence-number conflict on a data table is 409
   `CommitFailedException`.
+
+### 3.5 State formats and the segmented checkpoint
+
+All state lives under `CDCELL_STATE_URL` (`s3://bucket/prefix`,
+`memory://` for tests; `file://` only for create-only data, since a local
+directory has no If-Match). Code: `batch/state/`.
+
+```
+_cdcell/layout.json                          create-only {version, p}; mismatch → refuse
+_cdcell/lease.json                           CAS {version, owner, epoch, expires_ms}
+_cdcell/batches/<seq:020>.json               run plan, create-only
+_cdcell/batches/<seq:020>/p<k>.keys.json     create-only {seq, partition, merged, cells: {cell: {from, keys}}}
+_cdcell/batches/<seq:020>/p<k>.keys.merged   create-only marker
+_cdcell/batches/<seq:020>/p<k>.json          staged result, create-only
+_cdcell/batches/<seq:020>/commit.json        create-only {seq, partitions: {k: sha256}, fence_new_id}
+_cdcell/p<k>/checkpoint.json                 checkpoint manifest, CAS
+_cdcell/p<k>/ckpt/<lo:016x>-<seq:020>-<h16>.zst   checkpoint segments, create-only
+_cdcell/p<k>/pending.json                    CAS {seq, cells: {cell: keys}}
+snapshots/<urlenc(cell)>/<epoch:020>-<txid:020>.zst
+```
+
+**Versioning.** Every JSON document has a top-level `"version"` (now 1).
+A reader rejects a missing or unknown version and does not guess, so an
+older cdcell fails loudly on a newer layout. Snapshots start with an
+8-byte header (`cdsnap` and a big-endian u16 version) before the zstd
+frame. A format change bumps the version, and the new reader keeps reading
+the old version until a migration has rewritten it. `layout.json`'s
+version doubles as the version of the state layout as a whole.
+
+**Compact encodings.** A position is `[epoch, txid]`, an object is
+`[epoch, level, min, max]`, and a keyed object with its size (keys files,
+pending) is `[epoch, level, min, max, size]`. A cell checkpoint is
+`{cursor, last_l0?, gap?: {at, lists}, parked?: "hole"|"awaiting_opener"|"unproven",
+snapshot?: pos, replay?: [obj]}`. Absent fields are omitted.
+
+**Seq allocation.** Plan lists `_cdcell/batches/` once, `StartAfter` the
+last committed seq, so it never walks committed history. It takes
+`max(listed, last committed) + 1` and creates that run plan create-only. Of
+two concurrent plans, the loser gets `false` and stops.
+
+**Lease.** Taken when absent, expired, or already held by the same owner.
+Each take bumps `epoch`. A run never takes another holder's unexpired
+lease. Renewal is an If-Match PUT on the version from the holder's last
+write. It fails when the lease changed (taken over) or when the holder's
+own clock says it already expired: the run must stop. Release expires the
+lease in place.
+
+**Segmented checkpoint.** At billions of cells, a partition's checkpoint
+can't be one object rewritten every run. A cell's order key inside its
+partition is `h = u64 big-endian of sha256(cell)[0..8]` (the partition is
+the low bits of the first four bytes, so a partition's cells spread over
+the whole range), with ties broken by the cell id.
+
+- *Segments* are contiguous `h` ranges. Each is an immutable object:
+  zstd(level 3) of `{"version":1,"cells":[[cell, ckpt], …]}`, sorted by
+  `(h, cell)`. Its name is `<lo:016x>-<seq:020>-<first 16 hex of
+  sha256(body)>.zst`. A name is never reused across versions (the seq),
+  and identical content gets the identical name, so a rerun's create-only
+  PUT that finds the object present is a no-op.
+- The *manifest* `_cdcell/p<k>/checkpoint.json` is
+  `{version, seq, partition, segments: [{lo, name, cells, bytes}], retired: [name]}`.
+  Segment `i` covers `[lo_i, lo_{i+1})`, the first `lo` is 0 and the last
+  runs to `u64::MAX`. `retired` holds the previous version's segments
+  that this version dropped.
+- *Read* `k` cells: one manifest GET plus one GET per segment that holds
+  any of them. If a segment is gone (retired two versions later), the
+  reader rereads the manifest.
+- *Update* (one call per partition per batch, with every changed or removed
+  cell):
+  1. GET the manifest. If its `seq ≥` the batch's, stop (stale finisher or
+     rerun).
+  2. DELETE the segments in its `retired` (one version of grace for
+     readers).
+  3. GET each touched segment and apply the changes.
+  4. Split any segment above `max_cells` (default 32,768, a few MB of
+     JSON, about 1 MB compressed) into pieces of about `max_cells / 2`,
+     cutting only between distinct `h`. Drop emptied segments; the
+     neighbouring range absorbs theirs. Merge each rewritten segment below
+     `merge_below` (default 8,192) with one neighbour if the result fits,
+     with no cascading.
+  5. PUT the new segments create-only.
+  6. CAS the manifest with the new list and `retired = old − new`. A lost
+     CAS rereads from step 1.
+
+  A batch touching `k` cells reads and writes at most O(k) segments (about
+  2k GETs and k PUTs), plus one manifest GET and PUT, whatever the
+  partition's size. A crash at any op leaves either the old manifest, with
+  all its segments, or the new one: segments a manifest lists are deleted
+  only after a later manifest has dropped them. Orphans from a crash with
+  different content (not possible for a deterministic rerun) are left for
+  `cdcell maintain` to sweep, by listing `ckpt/` against the manifest.
+- The manifest is O(cells / segment size): about 30k entries for 10^9
+  cells at P=1, and about 2k per partition at P=16. A two-level manifest is
+  a compatible later version if a single partition needs more.
+- `cdcell repartition` (offline) scans each partition, splits cells by the
+  new partition bit and writes fresh manifests and segments.
 
 ## 4. History detail (customer choice)
 
