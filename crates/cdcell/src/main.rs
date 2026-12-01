@@ -1,6 +1,16 @@
 //! cdcell: CDC from celld Durable Objects to Iceberg.
 
+use cdcell::batch::cell::{ObjectCellSource, ObjectSnapshots};
+use cdcell::batch::config::BatchConfig;
+use cdcell::batch::run::{run_once, RunIo};
+use cdcell::batch::state::State;
+use cdcell::broker::jetstream::JetStream;
+use cdcell::lake::rest::RestLake;
+use cdcell::source::Store;
 use cdcell::{emit, iceberg_out, run};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -85,6 +95,101 @@ async fn selftest_fixture(dir: PathBuf, uri: &str, warehouse: &str, script: &str
     Ok(())
 }
 
+fn init_logs() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+}
+
+/// The Worker script: `CDCELL_SCRIPT`, else `deploy/current.json` in the
+/// celld bucket.
+async fn script_name(configured: Option<&str>, src: &Store) -> Result<String> {
+    if let Some(s) = configured {
+        return Ok(s.to_string());
+    }
+    let body = src
+        .get("deploy/current.json")
+        .await?
+        .context("deploy/current.json missing in the celld bucket; set CDCELL_SCRIPT")?;
+    let v: serde_json::Value = serde_json::from_slice(&body)?;
+    Ok(v["script_name"]
+        .as_str()
+        .context("deploy/current.json: no script_name")?
+        .to_string())
+}
+
+/// `cdcell run`: the batch runner (docs/batch-design.md §3.1). With
+/// `--once`, one run; else a run every `CDCELL_RUN_INTERVAL`. SIGTERM or
+/// Ctrl-C stops at the next batch boundary (the lease is released). A
+/// failed run exits non-zero.
+async fn batch_run(once: bool) -> Result<()> {
+    let cfg = BatchConfig::from_env()?;
+    if let Some(addr) = &cfg.metrics_addr {
+        cdcell::metrics::serve(addr).await?;
+    }
+    let source = cfg.source.store()?;
+    let script = script_name(cfg.script.as_deref(), &source).await?;
+    let state = State::new(cfg.state_store()?);
+    let cells = ObjectCellSource::new(source.object_store(), source.prefix());
+    let snaps = ObjectSnapshots::from_store(state.store().clone());
+    let lake = RestLake::connect(&cfg.lake).await?;
+    let broker = JetStream::connect(&cfg.broker).await?;
+    let mut settings = cfg.run.clone();
+    settings.script = script.clone();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let (stop, wake) = (stop.clone(), wake.clone());
+        tokio::spawn(async move {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler");
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            tracing::info!("stop requested: finishing at the next batch boundary");
+            stop.store(true, Ordering::SeqCst);
+            wake.notify_waiters();
+        });
+    }
+    tracing::info!(%script, p = settings.p, interval = ?cfg.interval, once, "cdcell batch runner");
+    loop {
+        let io = RunIo {
+            state: &state,
+            source: &cells,
+            snapshots: &snaps,
+            lake: &lake,
+            broker: &broker,
+            stop: Some(&stop),
+        };
+        let started = std::time::Instant::now();
+        let r = run_once(&settings, io).await.context("cdcell run failed")?;
+        let seqs: Vec<u64> = r.committed().map(|b| b.seq).collect();
+        tracing::info!(
+            took_ms = started.elapsed().as_millis() as u64,
+            notes = r.notes,
+            committed = ?seqs,
+            rolled_forward = ?r.rolled_forward,
+            blocked_by = ?r.blocked_by,
+            "run done"
+        );
+        if once || stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(cfg.interval) => {}
+            _ = wake.notified() => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -113,9 +218,14 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("run") => {
-            tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
+            init_logs();
+            batch_run(args.iter().any(|a| a == "--once")).await
+        }
+        Some("stream") => {
+            // The rev-5 streaming runner, until PR 10 removes it.
+            init_logs();
             run::run(run::Config::from_env()).await
         }
-        _ => bail!("usage: cdcell run | cdcell maintain [--retain-last N] [--older-than-s S] | cdcell selftest-fixture DIR [--catalog URI] [--warehouse W] [--script S]"),
+        _ => bail!("usage: cdcell run [--once] | cdcell stream | cdcell maintain [--retain-last N] [--older-than-s S] | cdcell selftest-fixture DIR [--catalog URI] [--warehouse W] [--script S]"),
     }
 }
