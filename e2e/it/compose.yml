@@ -1,0 +1,60 @@
+# Lake-side stack for the RestLake integration tests (tests/lake_rest_it.rs):
+# Lakekeeper on Postgres, and MinIO for the warehouse. The same images and
+# settings as the e2e stack (../docker-compose.yml, phase 2), nothing else,
+# under its own project name (cdcell-it) so it never touches e2e or
+# quickstart containers. Driven by run.sh, which also bootstraps Lakekeeper
+# and creates the warehouse.
+#
+# Host ports (loopback only; override with IT_LAKEKEEPER_PORT / IT_MINIO_PORT):
+#   18381  Lakekeeper (REST catalog at /catalog, management API)
+#   19300  MinIO S3 API
+
+name: cdcell-it
+
+services:
+  minio-it:
+    build: ../minio
+    image: cdcell-e2e/minio:local
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports: ["127.0.0.1:${IT_MINIO_PORT:-19300}:9000"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      retries: 60
+
+  lakekeeper-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 60
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    command: ["migrate"]
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      LAKEKEEPER__PG_ENCRYPTION_KEY: it-only-not-a-secret
+      RUST_LOG: info
+    depends_on:
+      lakekeeper-db: { condition: service_healthy }
+    restart: "no"
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    command: ["serve"]
+    environment: *lakekeeper-env
+    ports: ["127.0.0.1:${IT_LAKEKEEPER_PORT:-18381}:8181"]
+    depends_on:
+      lakekeeper-migrate: { condition: service_completed_successfully }
+      minio-it: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      retries: 60
