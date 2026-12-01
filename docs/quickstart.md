@@ -15,13 +15,14 @@ scripts/quickstart.sh query         # DuckDB: change logs, current state, histor
 scripts/quickstart.sh down          # stop and delete everything
 ```
 
-> **Status.** The batch runner (`cdcell run` repeating every
-> `CDCELL_RUN_INTERVAL`, v1 PRs 5-7) is still being built, so the `cdcell`
-> service is behind a compose profile. `up` starts everything around it.
-> `CDCELL=1 scripts/quickstart.sh up` builds and starts it. Today's
-> `cdcell run` (the streaming runner) already works end to end in this
-> stack. It commits every `CDCELL_COMMIT_INTERVAL_S` (60 s). The service is
-> wired to the contract in
+> **Status.** `cdcell run` is the batch runner (v1 PR 7): every
+> `CDCELL_RUN_INTERVAL` (1 minute here) it drains the broker, stages every
+> notified cell and commits one fenced, exactly-once batch per Iceberg
+> commit (`_cdcell_progress.batch` is the batch seq). The `cdcell` service
+> is still behind a compose profile while the runner gains its ops
+> features (PR 8): `CDCELL=1 scripts/quickstart.sh up` builds and starts
+> it. The rev-5 streaming runner is still in the binary as `cdcell stream`
+> until PR 10 removes it. The service is wired to the contract in
 > [The cdcell run environment](#the-cdcell-run-environment).
 
 ## What runs
@@ -37,7 +38,7 @@ loadgen ──HTTP──► celld (1 node, demo Worker "shop", one Durable Objec
               NATS JetStream stream CELLD (subject celld.objects, 14 d retention)
                          │
               cdcell run, every CDCELL_RUN_INTERVAL = 1m      (profile cdcell)
-                         │  state under s3://cdcell-state/_cdcell/
+                         │  state under s3://cdcell-state/ (_cdcell/, snapshots/)
                          ▼
   Lakekeeper (Iceberg REST catalog, Postgres) ──► warehouse cdc in s3://lake/cdc
                                                     SILVER  append-only change logs
@@ -206,36 +207,47 @@ esbuild 0.28.2 from the npm registry, with pinned SHA-256s.
 
 ## The cdcell run environment
 
-The `cdcell` service in `compose.quickstart.yml` sets the variables below.
-**Existing** variables are read today by `Config::from_env` in
-`crates/cdcell/src/run.rs` (the streaming runner), with the same names and
-meanings. **Assumed** variables are what the batch runner (PRs 5-8) is
-expected to read, taken from `docs/batch-design.md` /
-`docs/batch-implementation-plan.md`, or new here. **The runner PR should
-match these names, or update this file and the compose file.**
+`cdcell run` reads these variables (`BatchConfig::from_env` in
+`crates/cdcell/src/batch/config.rs`, the catalog ones through
+`RestConfig::from_env` in `crates/cdcell/src/lake/rest.rs`). A missing
+**required** variable stops it at start with an error naming every missing
+one; a malformed value does too.
 
-| Variable | Quickstart value | Status |
+| Variable | Quickstart value | Default / meaning |
 |---|---|---|
-| `CDCELL_NATS_URL` | `nats://nats:4222` | existing |
-| `CDCELL_STREAM` | `CELLD` | existing |
-| `CDCELL_CONSUMER` | `cdcell` | existing (durable pull consumer) |
-| `CDCELL_SOURCE_ENDPOINT` / `_BUCKET` / `_PREFIX` | `http://minio:9000` / `celld` / `""` | existing |
-| `CDCELL_SOURCE_ACCESS_KEY` / `_SECRET_KEY` | minioadmin | existing |
-| `CDCELL_STATE_ENDPOINT` / `_BUCKET` / `_PREFIX` | `http://minio:9000` / `cdcell-state` / `_cdcell/` | existing |
-| `CDCELL_STATE_ACCESS_KEY` / `_SECRET_KEY` | minioadmin | existing |
-| `CDCELL_CATALOG` | `http://lakekeeper:8181/catalog` | existing (the catalog URI) |
-| `CDCELL_WAREHOUSE` | `cdc` | existing |
-| `CDCELL_COMMIT_INTERVAL_S` | `60` | existing (streaming runner's commit cadence) |
-| `CDCELL_METRICS_ADDR` | `0.0.0.0:9464` | existing |
-| `CDCELL_RUN_INTERVAL` | `1m` | **assumed** (design §8: duration, default `3h`) |
-| `CDCELL_STATE_URL` | `s3://cdcell-state/_cdcell/` | **assumed** (plan: replaces `CDCELL_STATE_BUCKET`/`_PREFIX`; endpoint and keys still from `CDCELL_STATE_*`) |
-| `CDCELL_PARTITIONS` | `4` | **assumed** (plan default 16; 4 for a laptop) |
-| `CDCELL_MEMORY_MB` | `256` | **assumed** (plan: global byte budget) |
-| `CDCELL_TAIL` | `off` | **assumed** (design §2.4; default off) |
-| `CDCELL_SUBJECT` | `celld.objects` | **new, assumed**: the subject, if the JetStream adapter filters or creates the stream |
-| `CDCELL_SOURCE_REGION`, `CDCELL_STATE_REGION` | `us-east-1` | **new, assumed** (v1-plan P4: S3 region) |
-| `CDCELL_LAKE_ENDPOINT`, `_REGION`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE` | MinIO, `true` | **new, assumed** (v1-plan P4: static lake S3 fallback for catalogs that do not vend credentials; unused with Lakekeeper) |
+| `CDCELL_NATS_URL` | `nats://nats:4222` | **required**: the JetStream server |
+| `CDCELL_STREAM` | `CELLD` | `CELLD` |
+| `CDCELL_CONSUMER` | `cdcell` | `cdcell` (durable pull consumer, created if missing) |
+| `CDCELL_SUBJECT` | `celld.objects` | optional subject filter |
+| `CDCELL_ACK_WAIT` | | `5m`: redelivery timeout of drained, unacked messages |
+| `CDCELL_SOURCE_BUCKET` | `celld` | **required**: the celld bucket (read only) |
+| `CDCELL_SOURCE_ENDPOINT` / `_PREFIX` / `_REGION` | `http://minio:9000` / `""` / `us-east-1` | AWS endpoint, no prefix, `us-east-1` |
+| `CDCELL_SOURCE_ACCESS_KEY` / `_SECRET_KEY` | minioadmin | the AWS credential chain when unset |
+| `CDCELL_STATE_URL` | `s3://cdcell-state/` | **required**: cdcell's state (`s3://bucket/prefix`; `memory://` for tests) |
+| `CDCELL_STATE_ENDPOINT` / `_REGION` / `_ACCESS_KEY` / `_SECRET_KEY` | MinIO, minioadmin | for an S3-compatible state store; AWS chain when unset |
+| `CDCELL_CATALOG` | `http://lakekeeper:8181/catalog` | **required**: Iceberg REST catalog URI |
+| `CDCELL_WAREHOUSE` | `cdc` | **required** |
+| `CDCELL_CATALOG_TOKEN`, `CDCELL_CATALOG_CREDENTIAL`, `_SCOPE`, `_OAUTH2_URI`, `_PROPS`, `_TIMEOUT_S` | | catalog auth (token or OAuth2 client credentials), extra properties, timeout (60 s) |
+| `CDCELL_LAKE_S3_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`, `_PATH_STYLE` | unset (Lakekeeper vends credentials) | static lake storage settings. They override what the catalog vends, so set them only for a catalog that vends none. Static keys mixed with a vended session token are rejected (403) |
+| `CDCELL_SCRIPT` | | the Worker script; else `deploy/current.json` in the celld bucket |
+| `CDCELL_RUN_INTERVAL` | `1m` | `3h`; `30s`, `1m`, `3h`, `1d` (ignored by `cdcell run --once`) |
+| `CDCELL_PARTITIONS` | `4` | `16`, a power of two, pinned in `_cdcell/layout.json` |
+| `CDCELL_MEMORY_MB` | `256` | `1024`: the global byte budget of a stage |
+| `CDCELL_BATCH_CELLS` | | `100000` cells per batch; the rest wait in the pending sets |
+| `CDCELL_MAX_BATCHES` | | `64` sequential batches per run |
+| `CDCELL_DRAIN_MAX` | | `50000` notifications per batch |
+| `CDCELL_CELL_CONCURRENCY` | | `16` cells at once |
+| `CDCELL_SNAPSHOT_EVERY`, `CDCELL_GAP_LISTS`, `CDCELL_MAX_ROUNDS` | | `8`, `3`, planner default |
+| `CDCELL_PARTITION`, `CDCELL_PARTITION_<table>` | | `day(__ts)` |
+| `CELLD_LTX_RETENTION_SECS`, `CELLD_LTX_PAGED_MIN_MB` | | celld's settings, if changed there (`0`, `256`) |
+| `CDCELL_LEASE_TTL` | | `10m` (renewed during a run) |
+| `CDCELL_OWNER` | | `<hostname>-<pid>` |
+| `CDCELL_TAIL` | `off` | only `off` is supported |
+| `CDCELL_METRICS_ADDR` | `0.0.0.0:9464` | unset: no metrics endpoint |
 
-The command is `cdcell run` (repeat every `CDCELL_RUN_INTERVAL`).
-`restart: on-failure` covers a non-zero exit. The service starts after the
-stream, buckets, notification rule, Worker deployment and warehouse exist.
+`cdcell run` repeats every `CDCELL_RUN_INTERVAL`; `cdcell run --once` runs
+once for an external scheduler. A failed run exits non-zero
+(`restart: on-failure` restarts it; the next run rolls forward or replans).
+SIGTERM stops at the next batch boundary and releases the run lease. The
+service starts after the stream, buckets, notification rule, Worker
+deployment and warehouse exist.

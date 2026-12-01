@@ -307,6 +307,16 @@ Tests first: `run_once_end_to_end_type1_equals_oracle`, `commit_json_written_bef
 `hole_parks_after_three_runs_and_resumes_on_opener`, `previous_snapshot_deleted_after_checkpoint`,
 `lease_renewed_during_commit`.
 
+As built (PR 7, 7a-c merged, single process): `broker/{mod,jetstream}.rs` (`Broker`: `drain`/`ack`/`abandon`,
+`parse_s3_records`, `MemBroker`), `batch/registry.rs` (CAS schema registry), `batch/config.rs`
+(`BatchConfig::from_env`), `batch/run.rs` (`run_once`). One stage task per partition (files `b<seq>-t<k>-…`,
+recorded in `p<k>.json`). The fence take id comes from the last batch and the lease epoch, a batch's
+`fence_new_id` from its seq. The fence is taken lazily, so an idle run writes only the lease. A batch that changes
+nothing (pending-only cells that stay parked) is dropped, not committed. A `finished` marker per seq makes the
+roll forward a single GET. Spec evolution runs when a table is first touched in a batch, before its files. Deferred:
+`plan`/`stage`/`commit` as separate commands and `CDCELL_COMMIT_WAIT` (scale out), byte and row batch caps, the
+run report file, metrics (PR 8), and the full crash sweep (7d). `tests/batch_run.rs` covers the end-to-end flow.
+
 ### PR 7d `batch/7d-harness`: random histories and crashes
 Files: `tests/batch_random.rs`, kit generators.
 Tests first: `random_celld_histories_valid_and_converge` (64 seeds; generators cover merged drain L0s, L1s

@@ -29,10 +29,22 @@ impl Store {
         key: &str,
         secret: &str,
     ) -> Result<Store> {
+        Store::s3_in(endpoint, "us-east-1", bucket, prefix, key, secret)
+    }
+
+    /// [`Store::s3`] in a given region.
+    pub fn s3_in(
+        endpoint: &str,
+        region: &str,
+        bucket: &str,
+        prefix: &str,
+        key: &str,
+        secret: &str,
+    ) -> Result<Store> {
         let s3 = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(bucket)
-            .with_region("us-east-1")
+            .with_region(region)
             .with_access_key_id(key)
             .with_secret_access_key(secret)
             .with_allow_http(endpoint.starts_with("http://"))
@@ -43,6 +55,16 @@ impl Store {
             inner: Arc::new(s3),
             prefix: prefix.to_string(),
         })
+    }
+
+    /// The backing object store (without the prefix).
+    pub fn object_store(&self) -> Arc<dyn ObjectStore> {
+        self.inner.clone()
+    }
+
+    /// The key prefix (empty, or ending in `/`).
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// A store over any [`ObjectStore`] (tests wrap one to inject faults),
