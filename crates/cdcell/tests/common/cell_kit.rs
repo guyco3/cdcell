@@ -76,6 +76,8 @@ pub struct Kit {
     ts: i64,
     /// Notifications not yet taken.
     notes: Vec<SizedObj>,
+    /// The same notifications as full keys with sizes (a broker's view).
+    keyed: Vec<(String, u64)>,
 }
 
 fn block<F: std::future::Future>(f: F) -> F::Output {
@@ -171,6 +173,7 @@ impl Kit {
             dir,
             ts: 1_700_000_000_000,
             notes: Vec::new(),
+            keyed: Vec::new(),
         }
     }
 
@@ -184,6 +187,7 @@ impl Kit {
         let size = body.len() as u64;
         block(self.store.put(&Path::from(o.key(cell)), body.into())).unwrap();
         self.notes.push(SizedObj { obj: o, size });
+        self.keyed.push((o.key(cell), size));
     }
 
     fn put_own(&mut self, cell: &str, epoch: u64) {
@@ -193,6 +197,12 @@ impl Kit {
                 .put(&Path::from(format!("cells/{cell}/own.json")), own.into()),
         )
         .unwrap();
+    }
+
+    /// Takes the notifications sent so far as `(key, size)` (independent
+    /// of [`Kit::notes`]).
+    pub fn take_keys(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.keyed)
     }
 
     /// Takes the notifications sent so far.
