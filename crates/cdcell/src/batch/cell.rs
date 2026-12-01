@@ -421,6 +421,11 @@ impl ObjectSnapshots {
             store: Store::new(store, prefix),
         }
     }
+
+    /// Snapshots under the state prefix's root.
+    pub fn from_store(store: Store) -> ObjectSnapshots {
+        ObjectSnapshots { store }
+    }
 }
 
 #[async_trait]

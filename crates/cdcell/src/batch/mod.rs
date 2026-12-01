@@ -9,7 +9,10 @@
 pub mod budget;
 pub mod cell;
 pub mod chain;
+pub mod config;
 pub mod obj;
 pub mod partition;
 pub mod plan;
+pub mod registry;
+pub mod run;
 pub mod state;
