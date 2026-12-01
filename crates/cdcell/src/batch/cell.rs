@@ -63,52 +63,18 @@ use cdcell_core::{Decoder, Op, RowChange};
 use super::budget::Budget;
 use super::obj::{Obj, Pos};
 use super::plan::{
-    pending, plan_cell, prove, start_after_key, Base, CellView, Decision, Fetched, GapMemo,
-    ListReq, Listed, ParkReason, PlanSettings, Proven, StateAvail, Step, MAX_ROUNDS,
+    pending, plan_cell, prove, start_after_key, Base, CellView, Decision, Fetched, ListReq, Listed,
+    ParkReason, PlanSettings, Proven, StateAvail, Step, MAX_ROUNDS,
 };
+use super::state::snapshot;
 use crate::emit::{self, Kind};
 use crate::iceberg_out::OutRow;
 use crate::lake::{layout, Lake, TableName};
+use crate::source::Store;
 
 // ---- Inputs and outputs ----
 
-/// A per-cell object with its size in bytes (from the notification or the
-/// LIST), the unit of keys files and the pending set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SizedObj {
-    pub obj: Obj,
-    pub size: u64,
-}
-
-/// One cell's committed state (design §2.3), as the checkpoint keeps it.
-/// Field for field the checkpoint entry of `batch/state.rs` (PR 3).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CellCkpt {
-    /// The committed `(epoch, txid)`.
-    pub cursor: Pos,
-    /// The highest L0 end (or marker) at or below the cursor, in the
-    /// cursor's epoch ([`CellView::last_l0`]).
-    pub last_l0: Option<Pos>,
-    pub gap: Option<GapMemo>,
-    pub parked: Option<ParkReason>,
-    /// The position of the cell snapshot, if one is kept.
-    pub snapshot: Option<Pos>,
-    /// celld objects to apply on top of the snapshot (or, without one, on
-    /// top of the first, a full image) to reach the cursor.
-    pub replay: Vec<Obj>,
-}
-
-impl CellCkpt {
-    /// Whether the pages at the cursor can be restored without celld's
-    /// chain (a snapshot, or a replay list from a full image).
-    pub fn state(&self) -> StateAvail {
-        if self.snapshot.is_some() || !self.replay.is_empty() {
-            StateAvail::Present
-        } else {
-            StateAvail::Missing
-        }
-    }
-}
+pub use super::state::{CellCkpt, SizedObj};
 
 /// One cell's work in this run.
 #[derive(Clone, Copy, Debug)]
@@ -440,65 +406,36 @@ fn parse_epoch_dir(name: &str) -> Option<u64> {
     (e.to_string() == d).then_some(e)
 }
 
-/// The snapshot key of a cell at a position: under `snapshots/`, never
-/// under `cells/`, with the cell id percent-encoded so ids never nest.
-/// (PR 3's `state::snapshot::snapshot_key` stores zstd as `.zst`; this
-/// seam stores the raw image.)
-pub fn snapshot_key(cell: &str, at: Pos) -> String {
-    const CELL: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.');
-    format!(
-        "snapshots/{}/{:020}-{:020}.img",
-        percent_encoding::utf8_percent_encode(cell, CELL),
-        at.epoch,
-        at.txid
-    )
-}
+pub use super::state::snapshot::snapshot_key;
 
-/// [`SnapshotStore`] over an object store (the state prefix).
+/// [`SnapshotStore`] over an object store (the state prefix), in the
+/// `state::snapshot` format (versioned header + zstd image, create-only).
 #[derive(Clone)]
 pub struct ObjectSnapshots {
-    store: Arc<dyn ObjectStore>,
-    prefix: String,
+    store: Store,
 }
 
 impl ObjectSnapshots {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> ObjectSnapshots {
         ObjectSnapshots {
-            store,
-            prefix: prefix.to_string(),
+            store: Store::new(store, prefix),
         }
-    }
-
-    fn path(&self, cell: &str, at: Pos) -> Path {
-        Path::from(format!("{}{}", self.prefix, snapshot_key(cell, at)))
     }
 }
 
 #[async_trait]
 impl SnapshotStore for ObjectSnapshots {
     async fn get(&self, cell: &str, at: Pos) -> Result<Option<Vec<u8>>> {
-        match self.store.get(&self.path(cell, at)).await {
-            Ok(g) => Ok(Some(g.bytes().await?.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        snapshot::get_snapshot(&self.store, cell, at).await
     }
 
     async fn put(&self, cell: &str, at: Pos, image: &[u8]) -> Result<()> {
-        self.store
-            .put(&self.path(cell, at), image.to_vec().into())
-            .await?;
+        snapshot::put_snapshot(&self.store, cell, at, image).await?;
         Ok(())
     }
 
     async fn delete(&self, cell: &str, at: Pos) -> Result<()> {
-        match self.store.delete(&self.path(cell, at)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        snapshot::delete_snapshot(&self.store, cell, at).await
     }
 }
 
@@ -569,7 +506,7 @@ impl Run<'_> {
     }
 
     fn cursor(&self) -> Option<Pos> {
-        self.input.ckpt.map(|c| c.cursor)
+        self.input.ckpt.and_then(|c| c.cursor)
     }
 
     fn notified(&self) -> Vec<Obj> {
@@ -990,8 +927,14 @@ impl Run<'_> {
         self.out.stats.dropped = got.dropped.len() as u32;
 
         let Some(head) = got.head else {
-            // First sight and nothing proven: no cursor yet.
-            self.out.ckpt = None;
+            // First sight and nothing proven: no cursor yet. A park or an
+            // open gap is still kept, so the next run counts on from it.
+            self.out.ckpt = (got.parked.is_some() || got.gap.is_some()).then(|| CellCkpt {
+                cursor: None,
+                gap: got.gap,
+                parked: got.parked,
+                ..CellCkpt::default()
+            });
             self.out.parked = got.parked;
             self.out.pending = self.pending_for(&got);
             return Ok(());
@@ -1020,7 +963,7 @@ impl Run<'_> {
         self.out.snapshot_put = snapshot_put;
         self.out.snapshot_delete = old.filter(|o| Some(*o) != snapshot);
         self.out.ckpt = Some(CellCkpt {
-            cursor: head,
+            cursor: Some(head),
             last_l0: got.last_l0,
             gap: got.gap,
             parked: got.parked,
@@ -1241,7 +1184,7 @@ mod tests {
         let k = snapshot_key("Shop:a/b", Pos { epoch: 2, txid: 17 });
         assert_eq!(
             k,
-            "snapshots/Shop%3Aa%2Fb/00000000000000000002-00000000000000000017.img"
+            "snapshots/Shop%3Aa%2Fb/00000000000000000002-00000000000000000017.zst"
         );
         assert!(!k.starts_with("cells/"));
     }

@@ -177,6 +177,18 @@ pub struct CellCkpt {
     pub replay: Vec<Obj>,
 }
 
+impl CellCkpt {
+    /// Whether the pages at the cursor can be restored without celld's
+    /// chain (a snapshot, or a replay list from a full image).
+    pub fn state(&self) -> super::plan::StateAvail {
+        if self.snapshot.is_some() || !self.replay.is_empty() {
+            super::plan::StateAvail::Present
+        } else {
+            super::plan::StateAvail::Missing
+        }
+    }
+}
+
 /// `_cdcell/layout.json`: the partition count every command must agree on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
