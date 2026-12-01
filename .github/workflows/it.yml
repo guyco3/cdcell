@@ -1,0 +1,56 @@
+name: it
+
+# RestLake against a real Lakekeeper (+ Postgres, MinIO): e2e/it/run.sh
+# brings up e2e/it/compose.yml and runs the ignored tests of
+# crates/cdcell/tests/lake_rest_it.rs (the lake contract suite plus
+# REST-only cases). Runs when the lake, the REST writer or the IT change,
+# and on demand.
+
+on:
+  pull_request:
+    paths:
+      - "crates/cdcell/src/lake/**"
+      - "crates/cdcell/src/iceberg_out.rs"
+      - "crates/cdcell/src/capture.rs"
+      - "crates/cdcell/tests/lake_*.rs"
+      - "crates/cdcell/tests/lake_contract/**"
+      - "e2e/it/**"
+      - "e2e/minio/**"
+      - ".github/workflows/it.yml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: it-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lakekeeper:
+    name: lake IT (Lakekeeper)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (celld's version, as ci.yml)
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the tests (before the stack is up)
+        run: cargo test -p cdcell --locked --test lake_rest_it --no-run
+      - name: Lakekeeper IT
+        env:
+          IT_CARGO: cargo
+          IT_JOBS: "4"
+          IT_KEEP: "1"  # the next step reads the logs; the runner is discarded
+        run: e2e/it/run.sh
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose -p cdcell-it -f e2e/it/compose.yml logs --no-color --tail 200 || true

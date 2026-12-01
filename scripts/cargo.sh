@@ -17,7 +17,12 @@ IMAGE="${RUST_IMAGE:-cdcell/rust-dev:1.98.1-lld}"
 if [ -z "${RUST_IMAGE:-}" ] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -q -t "$IMAGE" -f "$SCRIPTS/rust-dev.Dockerfile" "$SCRIPTS" >/dev/null
 fi
-exec docker run --rm -i \
+# CDCELL_IT_* (integration test settings) are passed through.
+IT_ENV=()
+while IFS='=' read -r k _; do
+  case "$k" in CDCELL_IT_*) IT_ENV+=(-e "$k") ;; esac
+done < <(env)
+exec docker run --rm -i ${IT_ENV[@]+"${IT_ENV[@]}"} \
   -v "$PARENT:/work" -w "/work/$NAME" \
   -v cdcell-cargo-registry:/usr/local/cargo/registry \
   -v cdcell-cargo-git:/usr/local/cargo/git \

@@ -609,54 +609,12 @@ impl Sink {
         name: &str,
         cell: &str,
     ) -> Result<std::collections::BTreeSet<String>> {
-        use arrow_array::cast::AsArray;
-        use arrow_array::types::Int64Type;
-        use futures::TryStreamExt;
         let ident = TableIdent::new(NamespaceIdent::from_vec(ns.to_vec())?, name.to_string());
         if !self.catalog.table_exists(&ident).await? {
             return Ok(Default::default());
         }
         let table = self.catalog.load_table(&ident).await?;
-        if table.metadata().current_snapshot().is_none() {
-            return Ok(Default::default());
-        }
-        let pred =
-            iceberg::expr::Reference::new("__cell_id").equal_to(iceberg::spec::Datum::string(cell));
-        let stream = table
-            .scan()
-            .select(["__cell_id", "__key", "__op", "__epoch", "__txid"])
-            .with_filter(pred)
-            .build()?
-            .to_arrow()
-            .await?;
-        let batches: Vec<RecordBatch> = stream.try_collect().await?;
-        let mut rows = Vec::new();
-        for b in &batches {
-            let col = |n: &str| {
-                b.column_by_name(n)
-                    .ok_or_else(|| anyhow!("scan of {name}: no column {n}"))
-            };
-            let (c, k, o) = (
-                col("__cell_id")?.as_string::<i32>(),
-                col("__key")?.as_string::<i32>(),
-                col("__op")?.as_string::<i32>(),
-            );
-            let (e, t) = (
-                col("__epoch")?.as_primitive::<Int64Type>(),
-                col("__txid")?.as_primitive::<Int64Type>(),
-            );
-            for i in 0..b.num_rows() {
-                if c.value(i) == cell {
-                    rows.push((
-                        k.value(i).to_string(),
-                        o.value(i).to_string(),
-                        e.value(i),
-                        t.value(i),
-                    ));
-                }
-            }
-        }
-        Ok(crate::resync::live_keys(rows))
+        scan_live_keys(&table, cell).await
     }
 
     pub async fn tables_under(&self, root: &[String]) -> Result<Vec<TableIdent>> {
@@ -698,6 +656,59 @@ impl Sink {
             name.to_string(),
         ))
     }
+}
+
+/// Keys of `cell` whose latest change-log row in `table` (its current
+/// snapshot) is not a delete ([`crate::resync::live_keys`]); empty for a
+/// table without snapshots.
+pub async fn scan_live_keys(
+    table: &iceberg::table::Table,
+    cell: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use futures::TryStreamExt;
+    let name = table.identifier().name();
+    if table.metadata().current_snapshot().is_none() {
+        return Ok(Default::default());
+    }
+    let pred =
+        iceberg::expr::Reference::new("__cell_id").equal_to(iceberg::spec::Datum::string(cell));
+    let stream = table
+        .scan()
+        .select(["__cell_id", "__key", "__op", "__epoch", "__txid"])
+        .with_filter(pred)
+        .build()?
+        .to_arrow()
+        .await?;
+    let batches: Vec<RecordBatch> = stream.try_collect().await?;
+    let mut rows = Vec::new();
+    for b in &batches {
+        let col = |n: &str| {
+            b.column_by_name(n)
+                .ok_or_else(|| anyhow!("scan of {name}: no column {n}"))
+        };
+        let (c, k, o) = (
+            col("__cell_id")?.as_string::<i32>(),
+            col("__key")?.as_string::<i32>(),
+            col("__op")?.as_string::<i32>(),
+        );
+        let (e, t) = (
+            col("__epoch")?.as_primitive::<Int64Type>(),
+            col("__txid")?.as_primitive::<Int64Type>(),
+        );
+        for i in 0..b.num_rows() {
+            if c.value(i) == cell {
+                rows.push((
+                    k.value(i).to_string(),
+                    o.value(i).to_string(),
+                    e.value(i),
+                    t.value(i),
+                ));
+            }
+        }
+    }
+    Ok(crate::resync::live_keys(rows))
 }
 
 fn value_type(v: &OutValue) -> Option<PrimitiveType> {
