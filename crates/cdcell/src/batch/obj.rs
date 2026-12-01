@@ -3,27 +3,64 @@
 //! The units the planner reasons about: a position in a cell's history and
 //! one per-cell LTX object, as named by its key. PURE.
 
+use serde::{Deserialize, Serialize};
+
 use crate::keys::{self, ObjKey};
 
 /// A point in one cell's history. A cell's units are totally ordered by
 /// `(epoch, txid)` (design §2), so the derived `Ord` is that order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Serialized compactly as `[epoch, txid]` (state files).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(from = "(u64, u64)", into = "(u64, u64)")]
 pub struct Pos {
     pub epoch: u64,
     pub txid: u64,
+}
+
+impl From<(u64, u64)> for Pos {
+    fn from((epoch, txid): (u64, u64)) -> Pos {
+        Pos { epoch, txid }
+    }
+}
+
+impl From<Pos> for (u64, u64) {
+    fn from(p: Pos) -> (u64, u64) {
+        (p.epoch, p.txid)
+    }
 }
 
 /// One per-cell LTX object `cells/<cell>/ltx/e<epoch>/<level>/<min>-<max>.ltx`
 /// (the cell is implied by context). The derived `Ord` is
 /// `(epoch, level, min, max)`, the order LIST results are sorted into before
 /// planning (design §2.1); it is also the tie-break order of
-/// [`super::chain::best_path`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// [`super::chain::best_path`]. Serialized compactly as
+/// `[epoch, level, min, max]` (state files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(from = "(u64, u32, u64, u64)", into = "(u64, u32, u64, u64)")]
 pub struct Obj {
     pub epoch: u64,
     pub level: u32,
     pub min: u64,
     pub max: u64,
+}
+
+impl From<(u64, u32, u64, u64)> for Obj {
+    fn from((epoch, level, min, max): (u64, u32, u64, u64)) -> Obj {
+        Obj {
+            epoch,
+            level,
+            min,
+            max,
+        }
+    }
+}
+
+impl From<Obj> for (u64, u32, u64, u64) {
+    fn from(o: Obj) -> (u64, u32, u64, u64) {
+        (o.epoch, o.level, o.min, o.max)
+    }
 }
 
 impl Obj {
