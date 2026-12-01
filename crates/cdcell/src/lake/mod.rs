@@ -7,9 +7,10 @@
 //!   deterministic data file names, progress rows;
 //! - [`mem::MemLake`]: in memory, with the same commit semantics and fault
 //!   injection, for exactly-once tests;
-//! - `rest.rs` (PR 6): a REST catalog (Lakekeeper) through iceberg-rust,
-//!   committing with one `POST /v1/{prefix}/transactions/commit` built from
-//!   captured table commits ([`crate::capture`]).
+//! - [`rest::RestLake`]: an Iceberg REST catalog (Lakekeeper; any catalog
+//!   with `POST /v1/{prefix}/transactions/commit`) through iceberg-rust,
+//!   committing with one multi-table transaction built from captured table
+//!   commits ([`crate::capture`]) plus the hand-built fence advance.
 //!
 //! The batch flow over this trait (design §3.1):
 //!
@@ -26,6 +27,7 @@
 
 pub mod layout;
 pub mod mem;
+pub mod rest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -246,6 +248,26 @@ pub struct BatchCommit {
     pub tables: Vec<TableAppend>,
 }
 
+/// A test hook shared by the implementations ([`mem::MemLake::fail_next_commit`],
+/// [`rest::RestLake::fail_next_commit`]): how the next commit-like call
+/// ([`Lake::commit_batch`], [`Lake::take_fence`]) fails. `RestLake` injects
+/// it at the transport, around the real `/transactions/commit` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Rejected as a 409 [`CommitErr::Conflict`] (e.g. a table's sequence
+    /// number moved): nothing applied.
+    Conflict,
+    /// The request is lost: nothing applied, [`CommitErr::Ambiguous`].
+    LostRequest,
+    /// The response is lost: applied, then [`CommitErr::Ambiguous`].
+    LostResponse,
+    /// [`CommitErr::Ambiguous`] now; the request is held and lands (its
+    /// requirements checked then) at `land_late`: `MemLake` re-checks the
+    /// commit against the lake as it is then; `RestLake` sends the request
+    /// it built at the time, as a delayed packet would land.
+    LandsLate,
+}
+
 /// Lake errors other than commit outcomes.
 #[derive(Debug, thiserror::Error)]
 pub enum LakeError {
@@ -315,8 +337,9 @@ impl CommitErr {
     }
 }
 
-/// The Iceberg side of a batch run. Implementations: [`mem::MemLake`];
-/// `rest::RestLake` (PR 6).
+/// The Iceberg side of a batch run. Implementations: [`mem::MemLake`],
+/// [`rest::RestLake`]. Both pass the same behavioral suite
+/// (`tests/lake_contract`).
 #[async_trait]
 pub trait Lake: Send + Sync {
     /// Creates the table (and its namespaces) if missing, with the spec's

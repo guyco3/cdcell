@@ -422,7 +422,7 @@ cdcell commit               read every p<k>.json; one atomic commit with the fen
 | Failure | What happens |
 |---|---|
 | Before the commit (any error, crash) | The batch did not happen. The next plan merges its keys files and plans again from the checkpoint cursors with a new seq. Its staged files are orphans (`cdcell maintain` removes them, §6.3). |
-| Commit ambiguous (timeout, 5xx), or any 409 | Reload the fence head. Equal to our fixed new id (from `commit.json`) → committed, finish. Still our expected id → the 409 was another table (sequence number, from `maintain` or a customer's compaction): reload the tables, rebuild only the snapshot and manifest list over the new parent, reusing the staged files and manifests; retry with jitter (after an ambiguous outcome, resend). Anything else → another run took the fence: stop. So an ambiguous commit that lands late, followed by a resend that gets 409, is still committed. |
+| Commit ambiguous (timeout, 5xx), or any 409 | Reload the fence head. Equal to our fixed new id (from `commit.json`) → committed, finish. Still our expected id → the 409 was another table (sequence number, from `maintain` or a customer's compaction): reload the tables, rebuild the snapshot, manifests and manifest list over the new parent, reusing only the staged data files; retry with jitter (after an ambiguous outcome, resend). Anything else → another run took the fence: stop. So an ambiguous commit that lands late, followed by a resend that gets 409, is still committed. |
 | After the commit, before the checkpoint | On start, roll forward: the fence head summary (`cdcell.batch`, or `cdcell.last-batch` after a take) names the last committed seq; finish it from its `commit.json` only, never from table snapshot summaries (which `maintain` expires) or from `p<k>.json` files not listed there. |
 | Stale finisher | Checkpoint shards are written with ETag CAS and carry the last seq; a shard is never overwritten with a lower seq. Pending sets are CAS too. |
 | One cell fails (unreadable object, transient error) | The cell is left out with its cursor unchanged and none of its rows staged, logged and counted, and its keys go to the pending set for the next run. Other cells continue. |
@@ -447,6 +447,8 @@ Verified on Lakekeeper 0.15.0:
 - first take: `assert-ref-snapshot-id` with `snapshot-id: null` (branch
   absent);
 - `add-snapshot` whose manifest list need not exist (no data files);
+  cdcell still writes an empty one, so engines that read every snapshot's
+  manifest list (e.g. snapshot expiry) can;
 - `set-snapshot-ref` with `type: branch`;
 - success is 200 with an empty body;
 - a stale assert rejects the whole multi-table request with 409

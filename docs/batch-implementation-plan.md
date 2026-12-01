@@ -249,8 +249,9 @@ Tests first: `bootstrap_emits_r_rows_from_newest_full_image`, `incremental_one_v
 `resync_when_owner_epoch_paged_and_committed_epoch_gcd`, `fleet_cell_waits_for_per_cell_object`.
 
 ### PR 6 `batch/6-rest-lake`: REST Lake and ITs
-Files: `lake/rest.rs`, `tests/lakekeeper_it.rs` (`#[ignore]`, needs `CDCELL_IT_CATALOG`, run with
-`RUST_NET=cdcell-e2e_fleet`). Fence: `_cdcell_fence` branch `run`; take and commit send the PR 0 shapes
+Files: `lake/rest.rs`, `tests/lake_contract/` (the suite shared with `MemLake`, `tests/lake_mem.rs`),
+`tests/lake_rest_it.rs` (`#[ignore]`, needs `CDCELL_IT_CATALOG`; `e2e/it/run.sh` brings up its own
+Lakekeeper stack, CI: `.github/workflows/it.yml`). Fence: `_cdcell_fence` branch `run`; take and commit send the PR 0 shapes
 (summary `cdcell.batch`, `cdcell.last-batch`, `cdcell.fence-owner`).
 Tests first (no network): `data_file_json_round_trip_with_partition_and_stats`, `put_mode_create_on_parquet`,
 `raw_409_and_5xx_surface_unclassified`; IT: `it_fence_first_take_null_assert`,
