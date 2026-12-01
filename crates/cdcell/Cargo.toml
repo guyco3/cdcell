@@ -7,6 +7,7 @@ description = "CDC from celld Durable Objects to append-only Iceberg change logs
 
 [dependencies]
 cdcell-core = { path = "../cdcell-core" }
+celld-ltx.workspace = true
 iceberg = "=0.10.1"
 iceberg-catalog-rest = "=0.10.1"
 iceberg-storage-opendal = { version = "=0.10.1", features = ["opendal-s3"] }
