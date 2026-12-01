@@ -8,6 +8,7 @@
 //! [`out::MemSink`].
 
 pub mod batch;
+pub mod broker;
 pub mod capture;
 pub mod clock;
 pub mod emit;
