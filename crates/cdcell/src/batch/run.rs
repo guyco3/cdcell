@@ -363,7 +363,26 @@ impl Run<'_, '_> {
                     old_pending.insert(k, ps.cells);
                 }
             }
-            if work.is_empty() && open.is_empty() && old_pending.is_empty() {
+            // Unmerged keys files of plans that never committed.
+            let mut merged: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+            for &o in &open {
+                for k in 0..s.p {
+                    if io.state.keys_merged(o, k).await? {
+                        continue;
+                    }
+                    if let Some(f) = io.state.keys_file(o, k).await? {
+                        for (cell, ck) in f.cells {
+                            work.entry(k)
+                                .or_default()
+                                .entry(cell)
+                                .or_default()
+                                .extend(ck.keys);
+                        }
+                        merged.entry(k).or_default().push(o);
+                    }
+                }
+            }
+            if work.is_empty() && old_pending.is_empty() {
                 // Nothing but noise (own.json, test events): drop it.
                 io.broker.ack().await?;
                 break;
@@ -405,24 +424,6 @@ impl Run<'_, '_> {
             let seq = plan.seq;
 
             // Keys files: drained ∪ pending ∪ unmerged keys of open plans.
-            let mut merged: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-            for &o in open.iter().filter(|&&o| o < seq) {
-                for k in 0..s.p {
-                    if io.state.keys_merged(o, k).await? {
-                        continue;
-                    }
-                    if let Some(f) = io.state.keys_file(o, k).await? {
-                        for (cell, ck) in f.cells {
-                            work.entry(k)
-                                .or_default()
-                                .entry(cell)
-                                .or_default()
-                                .extend(ck.keys);
-                        }
-                        merged.entry(k).or_default().push(o);
-                    }
-                }
-            }
             for (k, cells) in &old_pending {
                 for (cell, keys) in cells {
                     work.entry(*k)

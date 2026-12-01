@@ -23,11 +23,11 @@ use cdcell::batch::obj::Pos;
 use cdcell::batch::partition::partition_of;
 use cdcell::batch::run::{run_once, RunIo, RunReport, RunSettings};
 use cdcell::batch::state::{Lease, LeaseTry, SegLimits, State};
-use cdcell::broker::{Broker, MemBroker, Note};
+use cdcell::broker::{MemBroker, Note};
 use cdcell::iceberg_out::{OutRow, OutValue};
 use cdcell::lake::layout;
 use cdcell::lake::mem::{Fault, MemLake};
-use cdcell::lake::TableName;
+use cdcell::lake::{Lake, TableName};
 use cdcell::source::Store;
 use cell_kit::{Kit, Rows};
 use store::{CrashMode, FaultyStore, OpKind};
@@ -263,8 +263,7 @@ async fn run_once_end_to_end_type1_equals_oracle() {
     h.check(true).await;
     let b = &r.batches[0];
     assert_eq!((b.cells, b.advanced, b.failed), (3, 3, 0));
-    // bootstrap rows are r, later versions c/u
-    assert!(h.rows().iter().any(|r| s(r, "__op") == "r"));
+    assert!(h.rows().iter().any(|r| s(r, "__op") == "u"));
 
     h.write(1);
     h.publish();
@@ -384,8 +383,9 @@ async fn crash_before_commit_keys_carried_to_next_run() {
     h.create(3);
     h.write(0);
     h.publish();
-    // staging dies writing a p<k>.json: the batch did not happen
-    h.faulty.fail_next(Some(OpKind::PutCreate), "*/p*.json", 1);
+    // the run dies writing commit.json: the batch did not happen
+    h.faulty
+        .fail_next(Some(OpKind::PutCreate), "*/commit.json", 1);
     assert!(h.run().await.is_err());
     assert!(h.rows().is_empty());
     assert_eq!(h.broker.unacked(), 0, "acked: the keys are in keys files");
@@ -493,7 +493,6 @@ async fn takeover_after_foreign_fence_take_keeps_last_batch() {
     // a new holder takes the fence behind our back (a stale lease)
     let fence = layout::fence_table(SCRIPT);
     let head = h.lake.fence_head(&fence).await.unwrap();
-    use cdcell::lake::Lake;
     h.lake
         .take_fence(&fence, &head, 42, "intruder")
         .await
@@ -541,4 +540,38 @@ async fn crash_at_every_op_of_one_batch_converges() {
             h.check(true).await;
         }
     }
+}
+
+#[tokio::test]
+async fn redelivered_keys_drop_the_batch_then_idle() {
+    let mut h = H::new(1);
+    h.create(2);
+    h.write(0);
+    let keys = h.kit.take_keys();
+    for (k, size) in &keys {
+        h.broker.publish(Note::new(k.clone(), *size));
+    }
+    h.run().await.unwrap();
+    let commits = h.lake.commits();
+    // the broker redelivers everything (at least once)
+    for (k, size) in &keys {
+        h.broker.publish(Note::new(k.clone(), *size));
+    }
+    let r = h.run().await.unwrap();
+    assert_eq!(r.batches.len(), 1);
+    assert!(!r.batches[0].committed, "nothing changed: {r:?}");
+    // only the run's fence take reached the lake
+    assert_eq!(h.lake.commits(), commits + 1);
+    let head = h
+        .lake
+        .fence_head(&layout::fence_table(SCRIPT))
+        .await
+        .unwrap();
+    assert_eq!(head.last_committed(), Some(1));
+    h.check(true).await;
+    // the dropped plan is not picked up again
+    let ops = h.faulty.op_count();
+    let r = h.run().await.unwrap();
+    assert!(r.batches.is_empty(), "{r:?}");
+    assert_eq!(h.state_writes_since(ops), Vec::<String>::new());
 }
