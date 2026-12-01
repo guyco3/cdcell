@@ -252,9 +252,9 @@ services:
     restart: on-failure
     environment:
       RUST_LOG: ${CDCELL_LOG:-info}
-      # schedule
+      # schedule: one batch run every interval (`cdcell run --once` for
+      # an external scheduler)
       CDCELL_RUN_INTERVAL: ${CDCELL_RUN_INTERVAL:-1m}
-      CDCELL_COMMIT_INTERVAL_S: "60"
       # broker: the JetStream stream MinIO publishes into
       CDCELL_NATS_URL: nats://nats:4222
       CDCELL_STREAM: CELLD
@@ -267,23 +267,22 @@ services:
       CDCELL_SOURCE_ACCESS_KEY: minioadmin
       CDCELL_SOURCE_SECRET_KEY: minioadmin
       CDCELL_SOURCE_REGION: us-east-1
-      # state: cdcell's private prefix
-      CDCELL_STATE_URL: s3://cdcell-state/_cdcell/
+      # state: cdcell's private bucket (keys _cdcell/… and snapshots/…)
+      CDCELL_STATE_URL: s3://cdcell-state/
       CDCELL_STATE_ENDPOINT: http://minio:9000
-      CDCELL_STATE_BUCKET: cdcell-state
-      CDCELL_STATE_PREFIX: _cdcell/
       CDCELL_STATE_ACCESS_KEY: minioadmin
       CDCELL_STATE_SECRET_KEY: minioadmin
       CDCELL_STATE_REGION: us-east-1
-      # catalog + lake (Lakekeeper vends lake credentials; the static
-      # CDCELL_LAKE_* fallback is for catalogs that do not)
+      # catalog + lake: Lakekeeper vends lake credentials; the static
+      # CDCELL_LAKE_S3_* settings are for catalogs that do not (they
+      # override vended ones, so they point at the same MinIO here)
       CDCELL_CATALOG: http://lakekeeper:8181/catalog
       CDCELL_WAREHOUSE: cdc
-      CDCELL_LAKE_ENDPOINT: http://minio:9000
-      CDCELL_LAKE_REGION: us-east-1
-      CDCELL_LAKE_ACCESS_KEY: minioadmin
-      CDCELL_LAKE_SECRET_KEY: minioadmin
-      CDCELL_LAKE_PATH_STYLE: "true"
+      CDCELL_LAKE_S3_ENDPOINT: http://minio:9000
+      CDCELL_LAKE_S3_REGION: us-east-1
+      CDCELL_LAKE_S3_ACCESS_KEY_ID: minioadmin
+      CDCELL_LAKE_S3_SECRET_ACCESS_KEY: minioadmin
+      CDCELL_LAKE_S3_PATH_STYLE: "true"
       # small machine
       CDCELL_PARTITIONS: "4"
       CDCELL_MEMORY_MB: "256"
