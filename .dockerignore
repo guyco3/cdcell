@@ -1,0 +1,10 @@
+# Only Cargo.toml, Cargo.lock, crates/ and LICENSE go into the cdcell image.
+target/
+.git/
+.github/
+e2e/
+docs/
+deploy/
+scripts/
+**/__pycache__/
+.cargo/config.toml
