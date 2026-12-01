@@ -228,7 +228,7 @@ one; a malformed value does too.
 | `CDCELL_CATALOG` | `http://lakekeeper:8181/catalog` | **required**: Iceberg REST catalog URI |
 | `CDCELL_WAREHOUSE` | `cdc` | **required** |
 | `CDCELL_CATALOG_TOKEN`, `CDCELL_CATALOG_CREDENTIAL`, `_SCOPE`, `_OAUTH2_URI`, `_PROPS`, `_TIMEOUT_S` | | catalog auth (token or OAuth2 client credentials), extra properties, timeout (60 s) |
-| `CDCELL_LAKE_S3_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`, `_PATH_STYLE` | MinIO, `true` | static lake storage settings; they override what the catalog vends, so set them only for a catalog that vends none (here they point at the same MinIO) |
+| `CDCELL_LAKE_S3_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`, `_PATH_STYLE` | unset (Lakekeeper vends credentials) | static lake storage settings. They override what the catalog vends, so set them only for a catalog that vends none. Static keys mixed with a vended session token are rejected (403) |
 | `CDCELL_SCRIPT` | | the Worker script; else `deploy/current.json` in the celld bucket |
 | `CDCELL_RUN_INTERVAL` | `1m` | `3h`; `30s`, `1m`, `3h`, `1d` (ignored by `cdcell run --once`) |
 | `CDCELL_PARTITIONS` | `4` | `16`, a power of two, pinned in `_cdcell/layout.json` |

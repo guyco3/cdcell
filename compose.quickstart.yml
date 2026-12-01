@@ -273,16 +273,11 @@ services:
       CDCELL_STATE_ACCESS_KEY: minioadmin
       CDCELL_STATE_SECRET_KEY: minioadmin
       CDCELL_STATE_REGION: us-east-1
-      # catalog + lake: Lakekeeper vends lake credentials; the static
-      # CDCELL_LAKE_S3_* settings are for catalogs that do not (they
-      # override vended ones, so they point at the same MinIO here)
+      # catalog + lake: Lakekeeper vends lake credentials (STS), so no
+      # CDCELL_LAKE_S3_* here. Static keys would override the vended key
+      # but not its session token, and MinIO rejects the mix (403).
       CDCELL_CATALOG: http://lakekeeper:8181/catalog
       CDCELL_WAREHOUSE: cdc
-      CDCELL_LAKE_S3_ENDPOINT: http://minio:9000
-      CDCELL_LAKE_S3_REGION: us-east-1
-      CDCELL_LAKE_S3_ACCESS_KEY_ID: minioadmin
-      CDCELL_LAKE_S3_SECRET_ACCESS_KEY: minioadmin
-      CDCELL_LAKE_S3_PATH_STYLE: "true"
       # small machine
       CDCELL_PARTITIONS: "4"
       CDCELL_MEMORY_MB: "256"
